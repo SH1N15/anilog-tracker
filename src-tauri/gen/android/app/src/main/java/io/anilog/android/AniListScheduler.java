@@ -21,6 +21,8 @@ final class AniListScheduler {
     private static final String ENDPOINT = "https://graphql.anilist.co";
     static final String QUERY = "query MobileSchedules($ids: [Int]) { Page(page: 1, perPage: 50) { media(type: ANIME, id_in: $ids) { id status coverImage { medium } nextAiringEpisode { episode airingAt } airingSchedule(notYetAired: false, perPage: 50) { nodes { episode airingAt } } futureAiringSchedule: airingSchedule(notYetAired: true, perPage: 50) { nodes { episode airingAt } } } } }";
     private static final long BANGUMI_EPISODES_CACHE_TTL_SECONDS = 24L * 60L * 60L;
+    private static final long BANGUMI_EPISODE_REQUEST_GAP_MS = 200L;
+    private static final int BANGUMI_READ_TIMEOUT_MS = 35_000;
     private static final long ANILIST_PRECISE_CACHE_MAX_AGE_SECONDS = 7L * 24L * 60L * 60L;
     private static final int ANILIST_SAFE_REQUESTS_PER_MINUTE = 30;
     private static volatile int anilistEffectiveRequestsPerMinute = ANILIST_SAFE_REQUESTS_PER_MINUTE;
@@ -108,16 +110,33 @@ final class AniListScheduler {
         if (BuildConfig.isOriginalEdition) return 0;
         JSONArray following = MobileStore.following(context);
         int updated = 0;
+        int consecutiveFailures = 0;
+        int networkRequests = 0;
+        long now = System.currentTimeMillis() / 1000L;
         for (int index = 0; index < following.length(); index++) {
             JSONObject follow = following.optJSONObject(index);
             if (follow == null || !"bangumi".equals(follow.optString("source"))) continue;
             int subject = follow.optInt("id");
             if (subject <= 0 || (target > 0 && subject != target)) continue;
-            JSONArray episodes;
-            try {
-                episodes = loadBangumiEpisodes(context, subject, force);
-            } catch (IOException | JSONException error) {
-                continue;
+            JSONArray episodes = MobileStore.bangumiEpisodesCache(
+                context, subject, now, force ? AniListRequestPolicy.MANUAL_COOLDOWN : BANGUMI_EPISODES_CACHE_TTL_SECONDS, true);
+            if (episodes == null) {
+                if (AniListRequestPolicy.shouldSkipLiveBangumiEpisodes(consecutiveFailures)) {
+                    episodes = MobileStore.bangumiEpisodesCache(context, subject, now, -1, false);
+                } else {
+                    if (networkRequests > 0) {
+                        try { Thread.sleep(BANGUMI_EPISODE_REQUEST_GAP_MS); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+                    }
+                    networkRequests++;
+                    try {
+                        episodes = requestBangumiEpisodes(context, subject);
+                        MobileStore.setBangumiEpisodesCache(context, subject, episodes, System.currentTimeMillis() / 1000L);
+                        consecutiveFailures = 0;
+                    } catch (IOException | JSONException error) {
+                        consecutiveFailures++;
+                        episodes = MobileStore.bangumiEpisodesCache(context, subject, now, -1, false);
+                    }
+                }
             }
             if (episodes == null) continue;
             MobileStore.applyEpisodeSchedule(context, subject, episodes, preciseCache(context, follow));
@@ -148,22 +167,6 @@ final class AniListScheduler {
             System.currentTimeMillis() / 1000L, ANILIST_PRECISE_CACHE_MAX_AGE_SECONDS);
     }
 
-    private static JSONArray loadBangumiEpisodes(Context context, int subject, boolean force) throws IOException, JSONException {
-        long now = System.currentTimeMillis() / 1000L;
-        JSONArray fresh = MobileStore.bangumiEpisodesCache(
-            context, subject, now, force ? AniListRequestPolicy.MANUAL_COOLDOWN : BANGUMI_EPISODES_CACHE_TTL_SECONDS, true);
-        if (fresh != null) return fresh;
-        try {
-            JSONArray episodes = requestBangumiEpisodes(context, subject);
-            MobileStore.setBangumiEpisodesCache(context, subject, episodes, now);
-            return episodes;
-        } catch (IOException | JSONException error) {
-            JSONArray stale = MobileStore.bangumiEpisodesCache(context, subject, now, -1, false);
-            if (stale != null) return stale;
-            throw error;
-        }
-    }
-
     private static JSONArray requestBangumiEpisodes(Context context, int subject) throws IOException, JSONException {
         if (BuildConfig.isOriginalEdition) throw new IOException("Bangumi is disabled");
         String base = MobileStore.bangumiApiBaseUrl(context);
@@ -176,7 +179,7 @@ final class AniListScheduler {
                 base + "/episodes?subject_id=" + subject + "&limit=200&offset=" + offset).openConnection();
             connection.setRequestMethod("GET");
             connection.setConnectTimeout(15_000);
-            connection.setReadTimeout(20_000);
+            connection.setReadTimeout(BANGUMI_READ_TIMEOUT_MS);
             connection.setRequestProperty("Accept", "application/json");
             connection.setRequestProperty("User-Agent", userAgent());
             String token = BangumiTokenStore.load(context);

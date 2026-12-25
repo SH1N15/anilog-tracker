@@ -1,6 +1,6 @@
 # AniList Request Policy
 
-This policy applies to the Tauri v0.7.7 release (since v0.7.6). Electron and Capacitor
+This policy applies to the Tauri v0.8.0 release (since v0.7.6). Electron and Capacitor
 fallback implementations keep their existing caches.
 
 The v0.7.6 runtime catalog identity supplement and date-only display

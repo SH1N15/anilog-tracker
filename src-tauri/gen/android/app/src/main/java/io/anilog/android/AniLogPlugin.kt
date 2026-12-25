@@ -16,10 +16,13 @@ import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.Executors
 
 @TauriPlugin
 class AniLogPlugin(private val activity: Activity) : Plugin(activity) {
   private val webDav = WebDavClient()
+  private val configExecutor = Executors.newSingleThreadExecutor()
+  private val quickExecutor = Executors.newCachedThreadPool()
 
   override fun load(webView: android.webkit.WebView) {
     NotificationScheduler.ensureChannel(activity.applicationContext)
@@ -29,74 +32,94 @@ class AniLogPlugin(private val activity: Activity) : Plugin(activity) {
 
   @Command
   fun configure(invoke: Invoke) {
-    // rc.4 问题 3：配置桥接是冷启动最重的 JNI 往返（快照写入 + 逐番重排
-    // 闹钟 + 缓存投影），耗时写进 logcat 供真机定位"正在读取本地数据"卡顿。
+    // rc.4 问题 3 / v0.8.0：配置桥接是较重的本地存储与闹钟重排往返，必须在
+    // 后台单线程顺序执行（绝不阻塞 Android 主 UI 线程），权限弹窗切回主线程。
     val startedAt = android.os.SystemClock.elapsedRealtime()
-    try {
-      val args = invoke.getArgs()
-      val before = MobileStore.following(activity.applicationContext)
-      val following = args.optJSONArray("following") ?: JSONArray()
-      val pendingTasks = args.optJSONArray("pendingTasks") ?: JSONArray()
-      MobileStore.configure(
-        activity.applicationContext,
-        following,
-        pendingTasks,
-        args.optJSONObject("followingDeletedAt") ?: JSONObject(),
-        args.optBoolean("notificationsEnabled", true),
-        args.optBoolean("createTasksEnabled", true),
-        args.optBoolean("dailyTaskReminderEnabled", false),
-        args.optString("dailyTaskReminderTime", "20:00"),
-        args.optString("uiLanguage", "zh-CN")
-      )
-      MobileStore.setBangumiApiBaseUrl(activity.applicationContext, if (BuildConfig.isOriginalEdition) "" else args.optString("bangumiApiBaseUrl", ""))
-      MobileStore.setPullCollectionsEnabled(activity.applicationContext, !BuildConfig.isOriginalEdition && args.optBoolean("pullCollections", false))
-      val caches = args.optJSONArray("anilistCache") ?: JSONArray()
-      for (index in 0 until caches.length()) {
-        val media = caches.optJSONObject(index) ?: continue
-        val fetchedAt = media.optLong("_fetchedAt")
-        if (fetchedAt > 0 && fetchedAt <= System.currentTimeMillis() / 1000L) {
-          MobileStore.setAnilistScheduleCache(activity.applicationContext, media, fetchedAt)
+    val args = invoke.getArgs()
+    configExecutor.execute {
+      try {
+        val before = MobileStore.following(activity.applicationContext)
+        val following = args.optJSONArray("following") ?: JSONArray()
+        val pendingTasks = args.optJSONArray("pendingTasks") ?: JSONArray()
+        MobileStore.configure(
+          activity.applicationContext,
+          following,
+          pendingTasks,
+          args.optJSONObject("followingDeletedAt") ?: JSONObject(),
+          args.optBoolean("notificationsEnabled", true),
+          args.optBoolean("createTasksEnabled", true),
+          args.optBoolean("dailyTaskReminderEnabled", false),
+          args.optString("dailyTaskReminderTime", "20:00"),
+          args.optString("uiLanguage", "zh-CN")
+        )
+        MobileStore.setBangumiApiBaseUrl(activity.applicationContext, if (BuildConfig.isOriginalEdition) "" else args.optString("bangumiApiBaseUrl", ""))
+        MobileStore.setPullCollectionsEnabled(activity.applicationContext, !BuildConfig.isOriginalEdition && args.optBoolean("pullCollections", false))
+        val caches = args.optJSONArray("anilistCache") ?: JSONArray()
+        for (index in 0 until caches.length()) {
+          val media = caches.optJSONObject(index) ?: continue
+          val fetchedAt = media.optLong("_fetchedAt")
+          if (fetchedAt > 0 && fetchedAt <= System.currentTimeMillis() / 1000L) {
+            MobileStore.setAnilistScheduleCache(activity.applicationContext, media, fetchedAt)
+          }
         }
-      }
-      AniListScheduler.refreshCachedSchedules(activity.applicationContext)
-      val current = MobileStore.following(activity.applicationContext)
-      val currentIds = (0 until current.length()).mapNotNull { current.optJSONObject(it)?.optInt("id") }.toSet()
-      for (index in 0 until before.length()) {
-        before.optJSONObject(index)?.optInt("id")?.takeIf { it !in currentIds }?.let { NotificationScheduler.cancel(activity.applicationContext, it) }
-      }
-      NotificationScheduler.scheduleAll(activity.applicationContext)
-      DailyTaskReminderScheduler.schedule(activity.applicationContext, false)
-      BackgroundSync.schedulePeriodic(activity.applicationContext)
-      if (args.optBoolean("notificationsEnabled", true) && Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-        ActivityCompat.requestPermissions(activity, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 41001)
-      }
-      android.util.Log.i("AniLog", "configure bridge finished in " + (android.os.SystemClock.elapsedRealtime() - startedAt) + "ms")
-      invoke.resolve(status(JSONArray(), false))
-    } catch (error: Exception) { invoke.reject(error.message, error) }
+        AniListScheduler.refreshCachedSchedules(activity.applicationContext)
+        val current = MobileStore.following(activity.applicationContext)
+        val currentIds = (0 until current.length()).mapNotNull { current.optJSONObject(it)?.optInt("id") }.toSet()
+        for (index in 0 until before.length()) {
+          before.optJSONObject(index)?.optInt("id")?.takeIf { it !in currentIds }?.let { NotificationScheduler.cancel(activity.applicationContext, it) }
+        }
+        NotificationScheduler.scheduleAll(activity.applicationContext)
+        DailyTaskReminderScheduler.schedule(activity.applicationContext, false)
+        BackgroundSync.schedulePeriodic(activity.applicationContext)
+        if (args.optBoolean("notificationsEnabled", true) && Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+          activity.runOnUiThread {
+            if (!activity.isFinishing && !activity.isDestroyed) {
+              ActivityCompat.requestPermissions(activity, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 41001)
+            }
+          }
+        }
+        android.util.Log.i("AniLog", "configure bridge finished in " + (android.os.SystemClock.elapsedRealtime() - startedAt) + "ms")
+        invoke.resolve(status(JSONArray(), false))
+      } catch (error: Exception) { invoke.reject(error.message, error) }
+    }
   }
 
   @Command
-  fun consumeEvents(invoke: Invoke) { invoke.resolve(status(MobileStore.consumeEvents(activity.applicationContext), true)) }
+  fun consumeEvents(invoke: Invoke) {
+    quickExecutor.execute {
+      try {
+        invoke.resolve(status(MobileStore.consumeEvents(activity.applicationContext), true))
+      } catch (error: Exception) { invoke.reject(error.message, error) }
+    }
+  }
 
   /** rc.4 问题 1（B）：Rust 用户动作（任务勾选/追番变更）后调用，排一个
    *  WorkManager 一次性同步，进程被厂商省电杀掉后仍能完成上传合并。 */
   @Command
   fun enqueueImmediateSync(invoke: Invoke) {
-    BackgroundSync.enqueueImmediate(activity.applicationContext)
-    invoke.resolve()
+    quickExecutor.execute {
+      try {
+        BackgroundSync.enqueueImmediate(activity.applicationContext)
+        invoke.resolve()
+      } catch (error: Exception) { invoke.reject(error.message, error) }
+    }
   }
 
   @Command
   fun getLegacyState(invoke: Invoke) {
-    invoke.resolve(JSObject()
-      .put("following", MobileStore.following(activity.applicationContext))
-      .put("pendingTasks", MobileStore.pendingTasks(activity.applicationContext))
-      .put("settings", JSObject()
-        .put("notifyWhenAired", MobileStore.notificationsEnabled(activity.applicationContext))
-        .put("createWatchTasks", MobileStore.createTasksEnabled(activity.applicationContext))
-        .put("dailyTaskReminderEnabled", MobileStore.dailyTaskReminderEnabled(activity.applicationContext))
-        .put("dailyTaskReminderTime", MobileStore.dailyTaskReminderTime(activity.applicationContext))
-        .put("uiLanguage", MobileStore.uiLanguage(activity.applicationContext))))
+    quickExecutor.execute {
+      try {
+        invoke.resolve(JSObject()
+          .put("following", MobileStore.following(activity.applicationContext))
+          .put("pendingTasks", MobileStore.pendingTasks(activity.applicationContext))
+          .put("settings", JSObject()
+            .put("notifyWhenAired", MobileStore.notificationsEnabled(activity.applicationContext))
+            .put("createWatchTasks", MobileStore.createTasksEnabled(activity.applicationContext))
+            .put("dailyTaskReminderEnabled", MobileStore.dailyTaskReminderEnabled(activity.applicationContext))
+            .put("dailyTaskReminderTime", MobileStore.dailyTaskReminderTime(activity.applicationContext))
+            .put("uiLanguage", MobileStore.uiLanguage(activity.applicationContext))))
+      } catch (error: Exception) { invoke.reject(error.message, error) }
+    }
   }
 
   @Command
@@ -122,17 +145,25 @@ class AniLogPlugin(private val activity: Activity) : Plugin(activity) {
   }
 
   @Command
-  fun getWebDavConfig(invoke: Invoke) { invoke.resolve(WebDavStore.publicConfig(activity.applicationContext)) }
+  fun getWebDavConfig(invoke: Invoke) {
+    quickExecutor.execute {
+      try {
+        invoke.resolve(WebDavStore.publicConfig(activity.applicationContext))
+      } catch (error: Exception) { invoke.reject(error.message, error) }
+    }
+  }
 
   @Command
   fun saveWebDavConfig(invoke: Invoke) {
-    try {
-      val args = invoke.getArgs()
-      val replacePassword = args.has("password")
-      val password = args.optString("password", "")
-      WebDavStore.save(activity.applicationContext, args.optBoolean("enabled", false), args.optString("baseUrl", ""), args.optString("username", "").trim(), password, replacePassword)
-      invoke.resolve(WebDavStore.publicConfig(activity.applicationContext))
-    } catch (error: Exception) { invoke.reject(error.message, error) }
+    val args = invoke.getArgs()
+    quickExecutor.execute {
+      try {
+        val replacePassword = args.has("password")
+        val password = args.optString("password", "")
+        WebDavStore.save(activity.applicationContext, args.optBoolean("enabled", false), args.optString("baseUrl", ""), args.optString("username", "").trim(), password, replacePassword)
+        invoke.resolve(WebDavStore.publicConfig(activity.applicationContext))
+      } catch (error: Exception) { invoke.reject(error.message, error) }
+    }
   }
 
   @Command
@@ -147,21 +178,41 @@ class AniLogPlugin(private val activity: Activity) : Plugin(activity) {
   @Command
   fun finishWebDavSync(invoke: Invoke) {
     val args = invoke.getArgs()
-    WebDavStore.finishSync(activity.applicationContext, if (args.has("error")) args.optString("error") else null)
-    invoke.resolve(WebDavStore.publicConfig(activity.applicationContext))
+    quickExecutor.execute {
+      try {
+        WebDavStore.finishSync(activity.applicationContext, if (args.has("error")) args.optString("error") else null)
+        invoke.resolve(WebDavStore.publicConfig(activity.applicationContext))
+      } catch (error: Exception) { invoke.reject(error.message, error) }
+    }
   }
 
   @Command
-  fun bangumiGetToken(invoke: Invoke) { invoke.resolve(JSObject().put("token", BangumiTokenStore.load(activity.applicationContext) ?: JSONObject.NULL)) }
+  fun bangumiGetToken(invoke: Invoke) {
+    quickExecutor.execute {
+      try {
+        invoke.resolve(JSObject().put("token", BangumiTokenStore.load(activity.applicationContext) ?: JSONObject.NULL))
+      } catch (error: Exception) { invoke.reject(error.message, error) }
+    }
+  }
 
   @Command
   fun bangumiSaveToken(invoke: Invoke) {
     val token = invoke.getArgs().optString("token", "")
-    invoke.resolve(JSObject().put("ok", BangumiTokenStore.save(activity.applicationContext, token)))
+    quickExecutor.execute {
+      try {
+        invoke.resolve(JSObject().put("ok", BangumiTokenStore.save(activity.applicationContext, token)))
+      } catch (error: Exception) { invoke.reject(error.message, error) }
+    }
   }
 
   @Command
-  fun bangumiClearToken(invoke: Invoke) { invoke.resolve(JSObject().put("ok", BangumiTokenStore.clear(activity.applicationContext))) }
+  fun bangumiClearToken(invoke: Invoke) {
+    quickExecutor.execute {
+      try {
+        invoke.resolve(JSObject().put("ok", BangumiTokenStore.clear(activity.applicationContext)))
+      } catch (error: Exception) { invoke.reject(error.message, error) }
+    }
+  }
 
   private fun status(events: JSONArray, consumeOpenTasks: Boolean): JSObject {
     val alarms = activity.getSystemService(AlarmManager::class.java)

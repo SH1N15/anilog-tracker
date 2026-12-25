@@ -32,5 +32,52 @@ assert.match(initializer, /start_webdav_background/);
 assert.match(mobileRs, /call_lock:\s*Arc<Mutex<\(\)>>/);
 assert.match(mobileRs, /call_lock[\s\S]{0,300}\.lock\(\)/,
   'Android bridge calls must be serialized during startup and foreground actions');
+assert.match(mobileRs, /fn run_network\(&self/,
+  'Long-running Android network bridge calls must use a dedicated non-call_lock path');
+assert.match(mobileRs, /run_network\(\s*"syncNow"/,
+  'syncNow must not hold call_lock across network I/O');
+assert.match(mobileRs, /run_network\(\s*"webDavDownload"/,
+  'webDavDownload must not hold call_lock across network I/O');
+assert.match(mobileRs, /run_network\(\s*"webDavUpload"/,
+  'webDavUpload must not hold call_lock across network I/O');
+assert.match(mobileRs, /run_network\(\s*"testWebDavConnection"/,
+  'testWebDavConnection must not hold call_lock across network I/O');
+
+for (const command of [
+  'toggle_follow',
+  'unfollow',
+  'update_follow_title',
+  'toggle_task',
+  'resolve_task_review',
+  'update_settings',
+  'get_cache_info',
+  'clear_cache',
+  'bangumi_update_sync_settings',
+  'bangumi_set_rating',
+  'bangumi_auth_status',
+  'bangumi_save_token',
+  'bangumi_disconnect',
+  'bangumi_set_api_base_url',
+  'bangumi_confirm_mapping',
+  'bangumi_skip_mapping',
+  'get_webdav_config',
+  'save_webdav_config',
+  'request_exact_scheduling',
+]) {
+  assert.match(
+    libRs,
+    new RegExp(`async fn ${command}\\b`),
+    `${command} must be async so Android IPC/Main thread never blocks during foreground navigation or sync`,
+  );
+}
+
+const pluginKt = fs.readFileSync(
+  path.join(root, 'src-tauri', 'gen', 'android', 'app', 'src', 'main', 'java', 'io', 'anilog', 'android', 'AniLogPlugin.kt'),
+  'utf8',
+);
+assert.match(pluginKt, /configExecutor\.execute/,
+  'AniLogPlugin.configure must run off the Android Main UI thread');
+assert.match(pluginKt, /quickExecutor\.execute/,
+  'AniLogPlugin local/keystore commands must run off the Android Main UI thread');
 
 console.log('Android startup bridge contract passed.');

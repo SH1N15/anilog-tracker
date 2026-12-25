@@ -19,11 +19,22 @@ pub struct MobileBridge {
 }
 
 impl MobileBridge {
+    /// Serialized path for fast local/config/keystore/startup bridge calls.
     fn run(&self, command: &str, payload: Value) -> anyhow::Result<Value> {
         let _guard = self
             .call_lock
             .lock()
             .map_err(|_| anyhow!("Android 原生桥接锁不可用"))?;
+        self.handle
+            .run_mobile_plugin(command, payload)
+            .map_err(|error| anyhow!(error.to_string()))
+    }
+
+    /// Non-blocking path for long-running network plugin calls (`syncNow`,
+    /// `webDavDownload`, `webDavUpload`, `testWebDavConnection`). Keeping these
+    /// off `call_lock` prevents foreground settings/navigation/keystore calls
+    /// from blocking behind slow upstream syncs.
+    fn run_network(&self, command: &str, payload: Value) -> anyhow::Result<Value> {
         self.handle
             .run_mobile_plugin(command, payload)
             .map_err(|error| anyhow!(error.to_string()))
@@ -73,7 +84,11 @@ pub fn configure(app: &AppHandle, context: &AppContext) -> anyhow::Result<Value>
     Ok(status)
 }
 
-fn merge_status(app: &AppHandle, context: &AppContext, status: &Value) -> anyhow::Result<usize> {
+fn merge_status(
+    app: &AppHandle,
+    context: &AppContext,
+    status: &Value,
+) -> anyhow::Result<(usize, bool)> {
     {
         let mut runtime = context
             .runtime
@@ -121,7 +136,7 @@ fn merge_status(app: &AppHandle, context: &AppContext, status: &Value) -> anyhow
     if value_bool(status.get("openTasks")) {
         let _ = app.emit("open-tasks", ());
     }
-    Ok(created)
+    Ok((created, changed))
 }
 
 pub fn consume_events(app: &AppHandle, context: &AppContext) -> anyhow::Result<Value> {
@@ -249,10 +264,12 @@ pub fn sync_native_with_policy(
     configure(app, context)?;
     let mut status = app
         .state::<MobileBridge>()
-        .run("syncNow", json!({"force": force, "target": target}))?;
-    let created = merge_status(app, context, &status)?;
+        .run_network("syncNow", json!({"force": force, "target": target}))?;
+    let (created, changed) = merge_status(app, context, &status)?;
     status["created"] = json!(created);
-    configure(app, context)?;
+    if changed {
+        configure(app, context)?;
+    }
     Ok(status)
 }
 
@@ -274,7 +291,7 @@ pub fn save_webdav_config(app: &AppHandle, config: &Value) -> anyhow::Result<Val
 
 pub fn test_webdav_connection(app: &AppHandle) -> anyhow::Result<Value> {
     app.state::<MobileBridge>()
-        .run("testWebDavConnection", json!({}))
+        .run_network("testWebDavConnection", json!({}))
 }
 
 // ---------------------------------------------------------------------------
@@ -370,7 +387,7 @@ pub fn sync_webdav(app: &AppHandle, context: &AppContext) -> anyhow::Result<Valu
         for attempt in 0..3 {
             let download = app
                 .state::<MobileBridge>()
-                .run("webDavDownload", json!({}))?;
+                .run_network("webDavDownload", json!({}))?;
             let found = value_bool(download.get("found"));
             let remote = if found {
                 let body = value_string(download.get("body"));
@@ -433,7 +450,7 @@ pub fn sync_webdav(app: &AppHandle, context: &AppContext) -> anyhow::Result<Valu
             {
                 break;
             }
-            let uploaded = app.state::<MobileBridge>().run(
+            let uploaded = app.state::<MobileBridge>().run_network(
                 "webDavUpload",
                 json!({
                     "body": serde_json::to_string_pretty(&merged)?,

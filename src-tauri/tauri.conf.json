@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "AniLog",
-  "version": "0.7.9",
+  "version": "0.8.0",
   "identifier": "io.anilog.desktop",
   "build": {
     "frontendDist": "../dist/tauri-standard",
@@ -48,7 +48,7 @@
       }
     },
     "android": {
-      "versionCode": 26,
+      "versionCode": 27,
       "debugApplicationIdSuffix": ".debug"
     }
   }

@@ -2451,9 +2451,9 @@ async fn refresh_season(
                     context.save_state().map_err(|error| error.to_string())?;
                     context.webdav_wakeup.notify_one();
                     context.sync_wakeup.notify_one();
-                    refresh_mobile_configuration(app, context)?;
+                    refresh_mobile_configuration(app, context).await?;
                     #[cfg(target_os = "android")]
-                    enqueue_native_sync(app);
+                    enqueue_native_sync(app).await;
                     emit_state(app, context);
                 }
                 let _ = app.emit(
@@ -3301,12 +3301,22 @@ async fn get_state(_app: AppHandle, context: State<'_, AppContext>) -> Result<Va
     Ok(context.public_state())
 }
 
-fn refresh_mobile_configuration(app: &AppHandle, context: &AppContext) -> Result<(), String> {
+async fn refresh_mobile_configuration(app: &AppHandle, context: &AppContext) -> Result<(), String> {
     #[cfg(target_os = "android")]
-    mobile::configure(app, context).map_err(|error| error.to_string())?;
+    {
+        let app = app.clone();
+        let context = context.clone();
+        return tauri::async_runtime::spawn_blocking(move || mobile::configure(&app, &context))
+            .await
+            .map_err(|error| error.to_string())?
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+    }
     #[cfg(not(target_os = "android"))]
-    let _ = (app, context);
-    Ok(())
+    {
+        let _ = (app, context);
+        Ok(())
+    }
 }
 
 /// rc.4 问题 1（B）：安卓侧用户动作（任务勾选/追番变更/核对撤销）后，除
@@ -3314,9 +3324,45 @@ fn refresh_mobile_configuration(app: &AppHandle, context: &AppContext) -> Result
 /// [`mobile::enqueue_immediate_sync`]）。仅安卓编译；各调用点在
 /// refresh_mobile_configuration 之后触发。
 #[cfg(target_os = "android")]
-fn enqueue_native_sync(app: &AppHandle) {
-    if let Err(error) = mobile::enqueue_immediate_sync(app) {
-        warn!("failed to enqueue native immediate sync: {error}");
+async fn enqueue_native_sync(app: &AppHandle) {
+    let app = app.clone();
+    match tauri::async_runtime::spawn_blocking(move || mobile::enqueue_immediate_sync(&app)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => warn!("failed to enqueue native immediate sync: {error}"),
+        Err(error) => warn!("failed to join native immediate sync task: {error}"),
+    }
+}
+
+#[cfg(target_os = "android")]
+async fn sync_native_with_policy_async(
+    app: &AppHandle,
+    context: &AppContext,
+    force: bool,
+    target: i64,
+) -> Result<Value, String> {
+    let app = app.clone();
+    let context = context.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        mobile::sync_native_with_policy(&app, &context, force, target)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
+#[cfg(feature = "standard")]
+async fn load_bangumi_token_async(context: &AppContext) -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        let tokens = context.bangumi_tokens.clone();
+        return tauri::async_runtime::spawn_blocking(move || tokens.load().ok().flatten())
+            .await
+            .ok()
+            .flatten();
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        context.bangumi_tokens.load().ok().flatten()
     }
 }
 
@@ -3705,58 +3751,60 @@ fn add_following_entry(state: &mut Value, anime: &Value, original: bool, offline
 }
 
 #[tauri::command]
-fn toggle_follow(
+async fn toggle_follow(
     app: AppHandle,
     context: State<'_, AppContext>,
     anime: Value,
 ) -> Result<Value, String> {
     let id = value_i64(anime.get("id"));
-    let mut state = context.state.lock().map_err(|_| "状态锁不可用")?;
-    let before: HashSet<i64> = state["following"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|entry| value_i64(entry.get("id")))
-        .collect();
-    if !remove_following(&mut state, id) {
-        add_following_entry(
+    let added: Vec<Value> = {
+        let mut state = context.state.lock().map_err(|_| "状态锁不可用")?;
+        let before: HashSet<i64> = state["following"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|entry| value_i64(entry.get("id")))
+            .collect();
+        if !remove_following(&mut state, id) {
+            add_following_entry(
+                &mut state,
+                &anime,
+                context.original,
+                &context.offline_bangumi,
+            );
+        }
+        let added: Vec<Value> = state["following"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|entry| !before.contains(&value_i64(entry.get("id"))))
+            .cloned()
+            .collect();
+        #[cfg(not(target_os = "android"))]
+        hydrate_cached_follow_schedules(
             &mut state,
-            &anime,
+            &context.cache_dir,
             context.original,
-            &context.offline_bangumi,
+            &added,
+            now_seconds(),
         );
-    }
-    let added: Vec<Value> = state["following"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|entry| !before.contains(&value_i64(entry.get("id"))))
-        .cloned()
-        .collect();
-    #[cfg(not(target_os = "android"))]
-    hydrate_cached_follow_schedules(
-        &mut state,
-        &context.cache_dir,
-        context.original,
-        &added,
-        now_seconds(),
-    );
-    drop(state);
+        added
+    };
     context.save_state().map_err(|error| error.to_string())?;
     context.webdav_wakeup.notify_one();
     // 问题 2b：追番/取消追番均为本地变更 → 唤醒桌面自动同步（写回收藏或
     // type=5）。函数内部按编译目标判空。
     notify_bangumi_sync_wakeup(true);
-    refresh_mobile_configuration(&app, &context)?;
+    refresh_mobile_configuration(&app, &context).await?;
     #[cfg(target_os = "android")]
-    enqueue_native_sync(&app);
+    enqueue_native_sync(&app).await;
     emit_state(&app, &context);
     refresh_new_follow_schedules(&app, &context, added);
     Ok(context.public_state())
 }
 
 #[tauri::command]
-fn unfollow(
+async fn unfollow(
     app: AppHandle,
     context: State<'_, AppContext>,
     anime_id: i64,
@@ -3771,9 +3819,9 @@ fn unfollow(
     context.save_state().map_err(|error| error.to_string())?;
     context.webdav_wakeup.notify_one();
     notify_bangumi_sync_wakeup(true);
-    refresh_mobile_configuration(&app, &context)?;
+    refresh_mobile_configuration(&app, &context).await?;
     #[cfg(target_os = "android")]
-    enqueue_native_sync(&app);
+    enqueue_native_sync(&app).await;
     emit_state(&app, &context);
     Ok(context.public_state())
 }
@@ -3815,7 +3863,7 @@ fn refresh_new_follow_schedules(app: &AppHandle, context: &AppContext, added: Ve
                         .map(|item| value_i64(item.get("id")))
                 })
                 .unwrap_or(target);
-            let _ = mobile::sync_native_with_policy(&app, &context, true, target);
+            let _ = sync_native_with_policy_async(&app, &context, true, target).await;
         }
     });
 }
@@ -3872,7 +3920,7 @@ fn hydrate_cached_follow_schedules(
 }
 
 #[tauri::command]
-fn update_follow_title(
+async fn update_follow_title(
     app: AppHandle,
     context: State<'_, AppContext>,
     anime_id: i64,
@@ -3882,30 +3930,31 @@ fn update_follow_title(
     if title.is_empty() {
         return Ok(context.public_state());
     }
-    let mut state = context.state.lock().map_err(|_| "状态锁不可用")?;
-    if let Some(followed) = state["following"].as_array_mut().and_then(|items| {
-        items
-            .iter_mut()
-            .find(|item| value_i64(item.get("id")) == anime_id)
-    }) {
-        followed["displayTitle"] = json!(title);
-        followed["titleSource"] = json!("custom");
-        if let Some(tasks) = state["tasks"].as_array_mut() {
-            for task in tasks
+    {
+        let mut state = context.state.lock().map_err(|_| "状态锁不可用")?;
+        if let Some(followed) = state["following"].as_array_mut().and_then(|items| {
+            items
                 .iter_mut()
-                .filter(|task| value_i64(task.get("animeId")) == anime_id)
-            {
-                task["animeTitle"] = json!(title);
+                .find(|item| value_i64(item.get("id")) == anime_id)
+        }) {
+            followed["displayTitle"] = json!(title);
+            followed["titleSource"] = json!("custom");
+            if let Some(tasks) = state["tasks"].as_array_mut() {
+                for task in tasks
+                    .iter_mut()
+                    .filter(|task| value_i64(task.get("animeId")) == anime_id)
+                {
+                    task["animeTitle"] = json!(title);
+                }
             }
+            mark_following_changed(&mut state, anime_id);
         }
-        mark_following_changed(&mut state, anime_id);
     }
-    drop(state);
     context.save_state().map_err(|error| error.to_string())?;
     context.webdav_wakeup.notify_one();
-    refresh_mobile_configuration(&app, &context)?;
+    refresh_mobile_configuration(&app, &context).await?;
     #[cfg(target_os = "android")]
-    enqueue_native_sync(&app);
+    enqueue_native_sync(&app).await;
     emit_state(&app, &context);
     Ok(context.public_state())
 }
@@ -4073,45 +4122,47 @@ fn notify_bangumi_sync_wakeup(wake: bool) {
 fn notify_bangumi_sync_wakeup(_wake: bool) {}
 
 #[tauri::command]
-fn toggle_task(
+async fn toggle_task(
     app: AppHandle,
     context: State<'_, AppContext>,
     task_id: String,
 ) -> Result<Value, String> {
-    let mut state = context.state.lock().map_err(|_| "状态锁不可用")?;
-    // 状态驱动追踪（任务 3）：完结集完成 → 条目自动转 done + finale-completed
-    // 事件（app.emit，standard only；original 无 Bangumi 概念，行为不变）。
-    #[cfg(feature = "standard")]
-    let mut finale_completed: Option<(i64, String)> = None;
-    #[cfg(not(feature = "standard"))]
-    let finale_completed: Option<(i64, String)> = None;
-    let bangumi_task_changed;
-    if let Some(task) = state["tasks"].as_array_mut().and_then(|items| {
-        items
-            .iter_mut()
-            .find(|task| value_string(task.get("id")) == task_id)
-    }) {
-        if watch_history::needs_review(task) {
-            return Err("请先核对这条观看记录".into());
-        }
-        if watch_history::is_reset(task) && watch_history::is_future(task, now_seconds()) {
-            return Err("这集尚未播出".into());
-        }
-        let _newly_completed = toggle_task_status(task);
-        bangumi_task_changed = value_i64(task.get("subjectId")) > 0;
-        // 快照后任务借用即终结，才能再借 &mut state 做条目级完结转换。
+    let (bangumi_task_changed, finale_completed) = {
+        let mut state = context.state.lock().map_err(|_| "状态锁不可用")?;
+        // 状态驱动追踪（任务 3）：完结集完成 → 条目自动转 done + finale-completed
+        // 事件（app.emit，standard only；original 无 Bangumi 概念，行为不变）。
         #[cfg(feature = "standard")]
-        {
-            let snapshot = task.clone();
-            update_progress_after_task_toggle(&mut state, &snapshot);
-            if _newly_completed {
-                finale_completed = mark_entry_done_on_finale(&mut state, &snapshot);
+        let mut finale_completed: Option<(i64, String)> = None;
+        #[cfg(not(feature = "standard"))]
+        let finale_completed: Option<(i64, String)> = None;
+        let bangumi_task_changed;
+        if let Some(task) = state["tasks"].as_array_mut().and_then(|items| {
+            items
+                .iter_mut()
+                .find(|task| value_string(task.get("id")) == task_id)
+        }) {
+            if watch_history::needs_review(task) {
+                return Err("请先核对这条观看记录".into());
             }
-        }
-    } else {
-        bangumi_task_changed = false;
+            if watch_history::is_reset(task) && watch_history::is_future(task, now_seconds()) {
+                return Err("这集尚未播出".into());
+            }
+            let _newly_completed = toggle_task_status(task);
+            bangumi_task_changed = value_i64(task.get("subjectId")) > 0;
+            // 快照后任务借用即终结，才能再借 &mut state 做条目级完结转换。
+            #[cfg(feature = "standard")]
+            {
+                let snapshot = task.clone();
+                update_progress_after_task_toggle(&mut state, &snapshot);
+                if _newly_completed {
+                    finale_completed = mark_entry_done_on_finale(&mut state, &snapshot);
+                }
+            }
+        } else {
+            bangumi_task_changed = false;
+        };
+        (bangumi_task_changed, finale_completed)
     };
-    drop(state);
     if let Some((subject_id, display_title)) = finale_completed {
         let _ = app.emit(
             "finale-completed",
@@ -4122,15 +4173,15 @@ fn toggle_task(
     context.webdav_wakeup.notify_one();
     // 问题 2b：bangumi 任务完成 → 动作唤醒桌面自动同步（写回单集进度）。
     notify_bangumi_sync_wakeup(bangumi_task_changed);
-    refresh_mobile_configuration(&app, &context)?;
+    refresh_mobile_configuration(&app, &context).await?;
     #[cfg(target_os = "android")]
-    enqueue_native_sync(&app);
+    enqueue_native_sync(&app).await;
     emit_state(&app, &context);
     Ok(context.public_state())
 }
 
 #[tauri::command]
-fn resolve_task_review(
+async fn resolve_task_review(
     app: AppHandle,
     context: State<'_, AppContext>,
     task_id: String,
@@ -4151,17 +4202,17 @@ fn resolve_task_review(
         heal_following_progress(&mut state);
     }
     context.save_state().map_err(|error| error.to_string())?;
-    refresh_mobile_configuration(&app, &context)?;
+    refresh_mobile_configuration(&app, &context).await?;
     context.webdav_wakeup.notify_one();
     notify_bangumi_sync_wakeup(true);
     #[cfg(target_os = "android")]
-    enqueue_native_sync(&app);
+    enqueue_native_sync(&app).await;
     emit_state(&app, &context);
     Ok(context.public_state())
 }
 
 #[tauri::command]
-fn update_settings(
+async fn update_settings(
     app: AppHandle,
     context: State<'_, AppContext>,
     settings: Value,
@@ -4177,52 +4228,56 @@ fn update_settings(
     let tray_visibility_changed = settings
         .as_object()
         .is_some_and(|patch| patch.contains_key("showTrayIcon"));
-    let mut state = context.state.lock().map_err(|_| "状态锁不可用")?;
-    if let Some(patch) = settings.as_object() {
-        if !context.original && patch.contains_key("bangumiApiBaseUrl") {
-            context
-                .bangumi_unavailable_until
-                .store(0, Ordering::Relaxed);
-        }
-        let target = state["settings"].as_object_mut().unwrap();
-        for (key, value) in patch {
-            if key == "showTrayIcon" && !value.is_boolean() {
-                continue;
+    #[cfg(desktop)]
+    let (launch_at_login, tray_visible);
+    {
+        let mut state = context.state.lock().map_err(|_| "状态锁不可用")?;
+        if let Some(patch) = settings.as_object() {
+            if !context.original && patch.contains_key("bangumiApiBaseUrl") {
+                context
+                    .bangumi_unavailable_until
+                    .store(0, Ordering::Relaxed);
             }
-            if key != "bangumiApiBaseUrl" || !context.original {
-                target.insert(key.clone(), value.clone());
+            let target = state["settings"].as_object_mut().unwrap();
+            for (key, value) in patch {
+                if key == "showTrayIcon" && !value.is_boolean() {
+                    continue;
+                }
+                if key != "bangumiApiBaseUrl" || !context.original {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+            if let Some(url) = target.get("bangumiApiBaseUrl").and_then(Value::as_str) {
+                target.insert(
+                    "bangumiApiBaseUrl".into(),
+                    json!(normalize_url(url, Some("/v0")).unwrap_or_default()),
+                );
+            }
+            if context.original {
+                target.insert("bangumiApiBaseUrl".into(), json!(""));
+            }
+            if let Some(time) = target.get("dailyTaskReminderTime").and_then(Value::as_str) {
+                if !is_valid_reminder_time(time) {
+                    target.insert("dailyTaskReminderTime".into(), json!("20:00"));
+                }
+            }
+            // 决策 11：standard 版用户编辑 settings.bangumiApiBaseUrl 时，同步写入
+            // 顶层 bangumi.apiBaseUrl，保持两处一致（original 不写 bangumi 块，
+            // 行为不变：仍然拒绝 bangumiApiBaseUrl 写入并强制为空）。
+            #[cfg(feature = "standard")]
+            if !context.original && patch.contains_key("bangumiApiBaseUrl") {
+                sync_bangumi_api_base_url_into_block(&mut state);
+            }
+            if context.original && patch.contains_key("titlePreference") {
+                refresh_original_followed_titles(&mut state);
             }
         }
-        if let Some(url) = target.get("bangumiApiBaseUrl").and_then(Value::as_str) {
-            target.insert(
-                "bangumiApiBaseUrl".into(),
-                json!(normalize_url(url, Some("/v0")).unwrap_or_default()),
-            );
-        }
-        if context.original {
-            target.insert("bangumiApiBaseUrl".into(), json!(""));
-        }
-        if let Some(time) = target.get("dailyTaskReminderTime").and_then(Value::as_str) {
-            if !is_valid_reminder_time(time) {
-                target.insert("dailyTaskReminderTime".into(), json!("20:00"));
-            }
-        }
-        // 决策 11：standard 版用户编辑 settings.bangumiApiBaseUrl 时，同步写入
-        // 顶层 bangumi.apiBaseUrl，保持两处一致（original 不写 bangumi 块，
-        // 行为不变：仍然拒绝 bangumiApiBaseUrl 写入并强制为空）。
-        #[cfg(feature = "standard")]
-        if !context.original && patch.contains_key("bangumiApiBaseUrl") {
-            sync_bangumi_api_base_url_into_block(&mut state);
-        }
-        if context.original && patch.contains_key("titlePreference") {
-            refresh_original_followed_titles(&mut state);
+        #[cfg(desktop)]
+        {
+            launch_at_login = value_bool(state["settings"].get("launchAtLogin"));
+            tray_visible = show_tray_icon(&state["settings"]);
         }
     }
-    #[cfg(desktop)]
-    let launch_at_login = value_bool(state["settings"].get("launchAtLogin"));
-    #[cfg(desktop)]
-    let tray_visible = show_tray_icon(&state["settings"]);
-    drop(state);
     #[cfg(desktop)]
     {
         reconcile_autostart(&app, launch_at_login).map_err(|error| error.to_string())?;
@@ -4248,7 +4303,7 @@ fn update_settings(
             setup_tray(&app, &context).map_err(|error| error.to_string())?;
         }
     }
-    refresh_mobile_configuration(&app, &context)?;
+    refresh_mobile_configuration(&app, &context).await?;
     emit_state(&app, &context);
     Ok(context.public_state())
 }
@@ -4263,8 +4318,7 @@ async fn sync_now(app: AppHandle, context: State<'_, AppContext>) -> Result<Valu
     {
         #[cfg(feature = "standard")]
         catalog_mapping::repair_following(&app, &context, true, None).await;
-        let status = mobile::sync_native_with_policy(&app, &context, true, 0)
-            .map_err(|error| error.to_string())?;
+        let status = sync_native_with_policy_async(&app, &context, true, 0).await?;
         let created = value_i64(status.get("created"));
         return Ok(
             json!({"created": created, "syncedAt": value_i64(status.get("syncedAt")),
@@ -6327,26 +6381,39 @@ fn claim_bangumi_cached_notifications(state: &mut Value, directory: &Path, now: 
     count
 }
 
-#[tauri::command]
-fn get_cache_info(context: State<'_, AppContext>) -> Value {
-    let bytes =
-        directory_size(&context.cache_dir) + directory_size(&context.data_dir.join("webview-data"));
+fn cache_info_value(cache_dir: &Path, webview_data_dir: &Path) -> Value {
+    let bytes = directory_size(cache_dir) + directory_size(webview_data_dir);
     json!({"bytes": bytes, "sessionBytes": 0, "legacyBytes": 0, "supported": true})
 }
 
 #[tauri::command]
-fn clear_cache(app: AppHandle, context: State<'_, AppContext>) -> Value {
+async fn get_cache_info(context: State<'_, AppContext>) -> Result<Value, String> {
+    let cache_dir = context.cache_dir.clone();
+    let webview_data_dir = context.data_dir.join("webview-data");
+    tauri::async_runtime::spawn_blocking(move || cache_info_value(&cache_dir, &webview_data_dir))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn clear_cache(app: AppHandle, context: State<'_, AppContext>) -> Result<Value, String> {
     #[cfg(desktop)]
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.clear_all_browsing_data();
     }
     #[cfg(not(desktop))]
     let _ = &app;
-    if context.cache_dir.exists() {
-        let _ = fs::remove_dir_all(&context.cache_dir);
-        let _ = fs::create_dir_all(&context.cache_dir);
-    }
-    get_cache_info(context)
+    let cache_dir = context.cache_dir.clone();
+    let webview_data_dir = context.data_dir.join("webview-data");
+    tauri::async_runtime::spawn_blocking(move || {
+        if cache_dir.exists() {
+            let _ = fs::remove_dir_all(&cache_dir);
+            let _ = fs::create_dir_all(&cache_dir);
+        }
+        cache_info_value(&cache_dir, &webview_data_dir)
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 fn directory_size(path: &Path) -> u64 {
@@ -8296,32 +8363,29 @@ async fn run_full_bangumi_sync_with_policy(
         let state = context.state.lock().map_err(|_| "状态锁不可用")?;
         bangumi_sync::sync_settings(&state).sync_enabled
     };
-    let has_token = context
-        .bangumi_tokens
-        .load()
-        .ok()
-        .flatten()
+    let has_token = load_bangumi_token_async(context)
+        .await
         .is_some_and(|token| !token.trim().is_empty());
     let scope = bangumi_sync_scope(sync_enabled, has_token);
     // LocalOnly 且 WebDAV 未启用时静默跳过坚果云步骤：不给未使用坚果云的
     // 用户写 lastSyncError（否则前台错误重试兜底会无意义地反复触发）。
     // Full 作用域保持 Phase 3 行为：始终尝试，失败计入错误摘要。
-    let webdav = if scope == BangumiSyncScope::Full || webdav_is_enabled(app, context) {
+    let webdav = if scope == BangumiSyncScope::Full || webdav_is_enabled(app, context).await {
         Some(perform_platform_webdav_sync(app, context))
     } else {
         None
     };
-    // 2) 主数据轻刷新：Android 桥为同步调用（错误忽略，保持 Phase 3 `let _`
-    //    语义，经 async 块延迟到步骤 2 位置执行）；桌面复用 sync_now_inner。
+    // 2) 主数据轻刷新：Android 桥经 spawn_blocking 卸载（不阻塞 Tokio 或主线程）；
+    //    桌面复用 sync_schedules。
     #[cfg(target_os = "android")]
     let schedule = async move {
         catalog_mapping::repair_following(app, context, force, None).await;
-        mobile::sync_native_with_policy(app, context, force, 0).map_err(|error| error.to_string())
+        sync_native_with_policy_async(app, context, force, 0).await
     };
     #[cfg(not(target_os = "android"))]
     let schedule = sync_schedules(app, context, force, None);
     let payload = run_full_bangumi_sync_core(context, scope, webdav, schedule).await?;
-    refresh_mobile_configuration(app, context)?;
+    refresh_mobile_configuration(app, context).await?;
     emit_state(app, context);
     Ok(payload)
 }
@@ -8795,7 +8859,7 @@ fn resolve_sync_enabled(explicit: Option<bool>, sub_switches: [Option<bool>; 4])
 }
 
 #[tauri::command]
-fn bangumi_update_sync_settings(
+async fn bangumi_update_sync_settings(
     app: AppHandle,
     context: State<'_, AppContext>,
     sync_enabled: Option<bool>,
@@ -8848,7 +8912,7 @@ fn bangumi_update_sync_settings(
             }
         }
         context.save_state().map_err(|error| error.to_string())?;
-        refresh_mobile_configuration(&app, &context)?;
+        refresh_mobile_configuration(&app, &context).await?;
         emit_state(&app, &context);
         return Ok(context.public_state());
     }
@@ -8964,7 +9028,11 @@ async fn bangumi_set_collection_status(
             }));
         }
         let dropped = status == "dropped";
-        let (has_token, base, write_payload, write_hash) = {
+        let loaded_token = load_bangumi_token_async(&context).await;
+        let has_token = loaded_token
+            .as_deref()
+            .is_some_and(|token| !token.trim().is_empty());
+        let (base, write_payload, write_hash) = {
             let mut state = context.state.lock().map_err(|_| "状态锁不可用")?;
             if !apply_bangumi_collection_status(&mut state, subject_id, &status) {
                 drop(state);
@@ -8974,12 +9042,6 @@ async fn bangumi_set_collection_status(
                     "state": context.public_state()
                 }));
             }
-            let has_token = context
-                .bangumi_tokens
-                .load()
-                .ok()
-                .flatten()
-                .is_some_and(|token| !token.trim().is_empty());
             let write_payload = if dropped {
                 Some(json!({"type": bangumi::SubjectCollectionType::Dropped.as_u32()}))
             } else {
@@ -9003,16 +9065,14 @@ async fn bangumi_set_collection_status(
                     .map(bangumi_sync::local_collection_hash)
             });
             let base = bangumi_base_urls(&state);
-            (has_token, base, write_payload, write_hash)
+            (base, write_payload, write_hash)
         };
         context.save_state().map_err(|error| error.to_string())?;
-        refresh_mobile_configuration(&app, &context)?;
+        refresh_mobile_configuration(&app, &context).await?;
         emit_state(&app, &context);
         let mut message = String::new();
         if has_token {
-            if let (Some(token), Some(payload)) =
-                (context.bangumi_tokens.load().ok().flatten(), write_payload)
-            {
+            if let (Some(token), Some(payload)) = (loaded_token, write_payload) {
                 let http_client = context.http_client().map_err(|error| error.to_string())?;
                 let client = bangumi::HttpBangumiClient::new(http_client, base);
                 // 远端已有收藏记录 → PATCH；404 → POST 创建（官方 `-` 占位）。
@@ -9065,7 +9125,7 @@ async fn bangumi_set_collection_status(
         context.webdav_wakeup.notify_one();
         // 本地变更 → 唤醒桌面自动同步（拉取对齐 + 失败兜底重试，PATCH 正确 type）。
         notify_bangumi_sync_wakeup(true);
-        refresh_mobile_configuration(&app, &context)?;
+        refresh_mobile_configuration(&app, &context).await?;
         emit_state(&app, &context);
         return Ok(json!({"ok": true, "message": message, "state": context.public_state()}));
     }
@@ -9102,7 +9162,7 @@ fn apply_bangumi_rating(state: &mut Value, subject_id: i64, rating: Option<u8>) 
 /// 条目并标记 lastChangedBy=local（H_local 随之变化，push_local_changes 幂等
 /// 判定后写回 PATCH rate；rating=null 表示清除评分）。
 #[tauri::command]
-fn bangumi_set_rating(
+async fn bangumi_set_rating(
     app: AppHandle,
     context: State<'_, AppContext>,
     subject_id: i64,
@@ -9116,17 +9176,18 @@ fn bangumi_set_rating(
         if rating.is_some_and(|value| value > 10) {
             return Ok(json!({"ok": false, "message": "评分需在 0-10 之间"}));
         }
-        let mut state = context.state.lock().map_err(|_| "状态锁不可用")?;
-        if !apply_bangumi_rating(&mut state, subject_id, rating) {
-            return Ok(json!({"ok": false, "message": "未找到对应追番条目"}));
+        {
+            let mut state = context.state.lock().map_err(|_| "状态锁不可用")?;
+            if !apply_bangumi_rating(&mut state, subject_id, rating) {
+                return Ok(json!({"ok": false, "message": "未找到对应追番条目"}));
+            }
         }
-        drop(state);
         context.save_state().map_err(|error| error.to_string())?;
         context.webdav_wakeup.notify_one();
         // 问题 2b：评分是本地变更（上方已置 lastChangedBy=local，核对无误）
         // → 唤醒桌面自动同步（写回 PATCH rate）。
         notify_bangumi_sync_wakeup(true);
-        refresh_mobile_configuration(&app, &context)?;
+        refresh_mobile_configuration(&app, &context).await?;
         emit_state(&app, &context);
         return Ok(json!({"ok": true, "message": "评分已保存，将在同步时写回 Bangumi"}));
     }
@@ -9138,33 +9199,67 @@ fn bangumi_set_rating(
 }
 
 #[tauri::command]
-fn bangumi_auth_status(context: State<'_, AppContext>) -> Result<Value, String> {
+async fn bangumi_auth_status(context: State<'_, AppContext>) -> Result<Value, String> {
     if context.original {
         return Ok(bangumi_auth_status_rejected());
     }
     #[cfg(feature = "standard")]
     {
-        let state = context.state.lock().map_err(|_| "状态锁不可用")?;
-        return Ok(bangumi_commands::auth_status(
-            &state,
-            context.bangumi_tokens.as_ref(),
-        ));
+        #[cfg(target_os = "android")]
+        {
+            let context = context.inner().clone();
+            return tauri::async_runtime::spawn_blocking(move || {
+                let state = context
+                    .state
+                    .lock()
+                    .map_err(|_| "状态锁不可用".to_string())?;
+                Ok(bangumi_commands::auth_status(
+                    &state,
+                    context.bangumi_tokens.as_ref(),
+                ))
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let state = context.state.lock().map_err(|_| "状态锁不可用")?;
+            return Ok(bangumi_commands::auth_status(
+                &state,
+                context.bangumi_tokens.as_ref(),
+            ));
+        }
     }
     #[cfg(not(feature = "standard"))]
     Ok(bangumi_auth_status_rejected())
 }
 
 #[tauri::command]
-fn bangumi_save_token(context: State<'_, AppContext>, token: String) -> Result<Value, String> {
+async fn bangumi_save_token(
+    context: State<'_, AppContext>,
+    token: String,
+) -> Result<Value, String> {
     if context.original {
         return Ok(bangumi_command_rejected());
     }
     #[cfg(feature = "standard")]
     {
-        return Ok(bangumi_commands::save_token(
-            context.bangumi_tokens.as_ref(),
-            &token,
-        ));
+        #[cfg(target_os = "android")]
+        {
+            let tokens = context.bangumi_tokens.clone();
+            return tauri::async_runtime::spawn_blocking(move || {
+                bangumi_commands::save_token(tokens.as_ref(), &token)
+            })
+            .await
+            .map_err(|error| error.to_string());
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            return Ok(bangumi_commands::save_token(
+                context.bangumi_tokens.as_ref(),
+                &token,
+            ));
+        }
     }
     #[cfg(not(feature = "standard"))]
     {
@@ -9174,16 +9269,31 @@ fn bangumi_save_token(context: State<'_, AppContext>, token: String) -> Result<V
 }
 
 #[tauri::command]
-fn bangumi_disconnect(context: State<'_, AppContext>) -> Result<Value, String> {
+async fn bangumi_disconnect(context: State<'_, AppContext>) -> Result<Value, String> {
     if context.original {
         return Ok(bangumi_command_rejected());
     }
     #[cfg(feature = "standard")]
     {
-        return Ok(bangumi_commands::disconnect(
-            context.bangumi_tokens.as_ref(),
-            &context.bangumi_username_cache,
-        ));
+        #[cfg(target_os = "android")]
+        {
+            let context = context.inner().clone();
+            return tauri::async_runtime::spawn_blocking(move || {
+                bangumi_commands::disconnect(
+                    context.bangumi_tokens.as_ref(),
+                    &context.bangumi_username_cache,
+                )
+            })
+            .await
+            .map_err(|error| error.to_string());
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            return Ok(bangumi_commands::disconnect(
+                context.bangumi_tokens.as_ref(),
+                &context.bangumi_username_cache,
+            ));
+        }
     }
     #[cfg(not(feature = "standard"))]
     Ok(bangumi_command_rejected())
@@ -9285,7 +9395,7 @@ async fn bangumi_get_user_collections(
 }
 
 #[tauri::command]
-fn bangumi_set_api_base_url(
+async fn bangumi_set_api_base_url(
     app: AppHandle,
     context: State<'_, AppContext>,
     base_url: String,
@@ -9296,7 +9406,7 @@ fn bangumi_set_api_base_url(
     #[cfg(feature = "standard")]
     {
         bangumi_commands::set_api_base_url(&context, &base_url)?;
-        refresh_mobile_configuration(&app, &context)?;
+        refresh_mobile_configuration(&app, &context).await?;
         emit_state(&app, &context);
         Ok(context.public_state())
     }
@@ -9376,7 +9486,7 @@ fn bangumi_resolve_mapping(
 }
 
 #[tauri::command]
-fn bangumi_confirm_mapping(
+async fn bangumi_confirm_mapping(
     app: AppHandle,
     context: State<'_, AppContext>,
     anime_id: i64,
@@ -9403,7 +9513,7 @@ fn bangumi_confirm_mapping(
         }
         context.save_state().map_err(|error| error.to_string())?;
         context.webdav_wakeup.notify_one();
-        refresh_mobile_configuration(&app, &context)?;
+        refresh_mobile_configuration(&app, &context).await?;
         emit_state(&app, &context);
         return Ok(context.public_state());
     }
@@ -9415,7 +9525,7 @@ fn bangumi_confirm_mapping(
 }
 
 #[tauri::command]
-fn bangumi_skip_mapping(
+async fn bangumi_skip_mapping(
     app: AppHandle,
     context: State<'_, AppContext>,
     anime_id: i64,
@@ -9440,7 +9550,7 @@ fn bangumi_skip_mapping(
         }
         context.save_state().map_err(|error| error.to_string())?;
         context.webdav_wakeup.notify_one();
-        refresh_mobile_configuration(&app, &context)?;
+        refresh_mobile_configuration(&app, &context).await?;
         emit_state(&app, &context);
         return Ok(context.public_state());
     }
@@ -9967,18 +10077,22 @@ fn claim_merged_airing_notifications(state: &mut Value, now: i64) -> usize {
 }
 
 #[tauri::command]
-fn get_webdav_config(_app: AppHandle, context: State<'_, AppContext>) -> Result<Value, String> {
+async fn get_webdav_config(_app: AppHandle, context: State<'_, AppContext>) -> Result<Value, String> {
     #[cfg(target_os = "android")]
     {
         let _ = &context;
-        return mobile::get_webdav_config(&_app).map_err(|error| error.to_string());
+        let app = _app.clone();
+        return tauri::async_runtime::spawn_blocking(move || mobile::get_webdav_config(&app))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string());
     }
     #[cfg(not(target_os = "android"))]
     Ok(webdav_config(&context))
 }
 
 #[tauri::command]
-fn save_webdav_config(
+async fn save_webdav_config(
     _app: AppHandle,
     context: State<'_, AppContext>,
     config: Value,
@@ -9990,18 +10104,22 @@ fn save_webdav_config(
             normalize_url(&value_string(config.get("baseUrl")), None)
                 .map_err(|error| error.to_string())?
         );
-        let current = mobile::get_webdav_config(&_app).map_err(|error| error.to_string())?;
-        let has_password = !value_string(config.get("password")).is_empty()
-            || value_bool(current.get("hasPassword"));
-        validate_webdav_config(
-            value_bool(config.get("enabled")),
-            &value_string(config.get("baseUrl")),
-            &value_string(config.get("username")),
-            has_password,
-        )
+        let app = _app.clone();
+        let saved = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<Value> {
+            let current = mobile::get_webdav_config(&app)?;
+            let has_password = !value_string(config.get("password")).is_empty()
+                || value_bool(current.get("hasPassword"));
+            validate_webdav_config(
+                value_bool(config.get("enabled")),
+                &value_string(config.get("baseUrl")),
+                &value_string(config.get("username")),
+                has_password,
+            )?;
+            mobile::save_webdav_config(&app, &config)
+        })
+        .await
+        .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())?;
-        let saved =
-            mobile::save_webdav_config(&_app, &config).map_err(|error| error.to_string())?;
         if value_bool(saved.get("enabled")) {
             context.webdav_wakeup.notify_one();
         }
@@ -10038,7 +10156,11 @@ async fn test_webdav_connection(
     #[cfg(target_os = "android")]
     {
         let _ = &context;
-        return mobile::test_webdav_connection(&_app).map_err(|error| error.to_string());
+        let app = _app.clone();
+        return tauri::async_runtime::spawn_blocking(move || mobile::test_webdav_connection(&app))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string());
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -10089,7 +10211,13 @@ async fn perform_platform_webdav_sync(
 ) -> anyhow::Result<Value> {
     let _guard = context.webdav_sync_lock.lock().await;
     #[cfg(target_os = "android")]
-    return mobile::sync_webdav(app, context);
+    {
+        let app = app.clone();
+        let context = context.clone();
+        return tauri::async_runtime::spawn_blocking(move || mobile::sync_webdav(&app, &context))
+            .await
+            .map_err(|error| anyhow!(error.to_string()))?;
+    }
     #[cfg(not(target_os = "android"))]
     perform_webdav_sync(app, context).await
 }
@@ -10133,12 +10261,15 @@ async fn perform_webdav_sync_tracked(
     result
 }
 
-fn webdav_is_enabled(app: &AppHandle, context: &AppContext) -> bool {
+async fn webdav_is_enabled(app: &AppHandle, context: &AppContext) -> bool {
     #[cfg(target_os = "android")]
     {
         let _ = context;
-        return mobile::get_webdav_config(app)
+        let app = app.clone();
+        return tauri::async_runtime::spawn_blocking(move || mobile::get_webdav_config(&app))
+            .await
             .ok()
+            .and_then(Result::ok)
             .is_some_and(|config| value_bool(config.get("enabled")));
     }
     #[cfg(not(target_os = "android"))]
@@ -10265,7 +10396,7 @@ async fn webdav_sync_worker(app: AppHandle, context: AppContext) {
             .is_ok()
             {}
         }
-        if webdav_is_enabled(&app, &context) {
+        if webdav_is_enabled(&app, &context).await {
             // 问题 3：空闲 tick 与唤醒 tick 一律走完整同步循环（下载→
             // merge→reconcile→上传；无变化时上传自动跳过），成功后记账
             // lastWebDavSyncAt 真实前进；不与手动同步并发的锁语义不变。
@@ -10278,9 +10409,15 @@ async fn webdav_sync_worker(app: AppHandle, context: AppContext) {
 }
 
 #[tauri::command]
-fn request_exact_scheduling(_app: AppHandle) -> Result<(), String> {
+async fn request_exact_scheduling(_app: AppHandle) -> Result<(), String> {
     #[cfg(target_os = "android")]
-    mobile::request_exact_scheduling(&_app).map_err(|error| error.to_string())?;
+    {
+        let app = _app.clone();
+        tauri::async_runtime::spawn_blocking(move || mobile::request_exact_scheduling(&app))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+    }
     Ok(())
 }
 
@@ -10586,7 +10723,7 @@ fn claim_daily_task_reminder(
 /// 30 分钟新鲜度门避免重复触网。
 #[cfg(desktop)]
 async fn refresh_webdav_before_reminder(app: &AppHandle, context: &AppContext) {
-    if !webdav_is_enabled(app, context) {
+    if !webdav_is_enabled(app, context).await {
         return;
     }
     // perform_webdav_sync 成功后写配置文件的 lastSyncAt（两 edition 通用）。

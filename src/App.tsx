@@ -154,6 +154,8 @@ function App() {
   const nowSeason = currentSeason();
   const initialUi = useMemo(() => loadUiState(nowSeason), [nowSeason.season, nowSeason.year]);
   const [view, setView] = useState<ViewId>(initialUi.view);
+  const viewRef = useRef<ViewId>(initialUi.view);
+  viewRef.current = view;
   const [state, setState] = useState<AppState>(EMPTY_STATE);
   const [stateReady, setStateReady] = useState(false);
   const [stateLoadError, setStateLoadError] = useState('');
@@ -285,14 +287,14 @@ function App() {
         const result = await api.bangumiSyncNow();
         setState(await api.getState());
         setLastSyncMessage(localizeMessage(result.message, language));
-        if (view === 'season') await loadSeason(true);
+        if (viewRef.current === 'season') await loadSeason(true);
         return;
       }
       const result = await api.syncNow();
       setState(await api.getState());
       setLastSyncMessage(result.warning ? localizeMessage(result.warning, language)
         : result.created ? t(`新增 ${result.created} 个观看任务`, `${result.created} watch task${result.created === 1 ? '' : 's'} added`) : t('已是最新状态', 'Already up to date'));
-      if (view === 'season') await loadSeason(true);
+      if (viewRef.current === 'season') await loadSeason(true);
     } catch (reason) {
       setLastSyncMessage(reason instanceof Error ? localizeMessage(reason.message, language) : t('同步失败', 'Sync failed'));
     } finally {

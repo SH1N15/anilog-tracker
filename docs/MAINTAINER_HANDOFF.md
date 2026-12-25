@@ -2,7 +2,7 @@
 
 本文档面向后续维护者和 AI，记录项目事实、关键行为和发布约束。它不是用户使用手册，也不包含任何密码、密钥或账户信息。
 
-> `v0.7.9` 在 `v0.7.8` 基础上自动回填已追番条目缺失的总集数 `episodes`（使完结集勾选后稳定触发自动转“看过”与评分横幅），并引入本机 `airingStatus` 字段优化「我的追番」已完结展示（WebDAV 剥离）。维护者于 2026-12-25 授权打包并发布 `v0.7.9`（Android `versionCode=26`）。Standard 仍由 Bangumi 确认逐集身份，AniList 补充精确时间；目录日期不创建任务或精确提醒。
+> `v0.8.0` 在 `v0.7.9` 基础上彻底修复 Android 端在手动同步转圈期间点击底栏切页或触发设置读取时的界面阻塞卡死问题（拆分 Android 桥接长耗时网络调用出 `call_lock`、将全部桥接与缓存 Tauri 命令异步化并经 `spawn_blocking` 卸载、将 `AniLogPlugin` 本地配置/安全存储命令移出 Android 主 UI 线程，同时为 Android Bangumi 集数同步补齐 3 次连续失败熔断与 35 秒读取超时）。维护者于 2026-12-26 授权打包并发布 `v0.8.0`（Android `versionCode=27`）。Standard 仍由 Bangumi 确认逐集身份，AniList 补充精确时间；目录日期不创建任务或精确提醒。
 
 ## 1. 项目现状
 
@@ -10,15 +10,15 @@ AniLog 是本地优先的 Windows/Android 追番工具，提供季度新番、�
 
 - 仓库：`https://github.com/SH1N15/anilog-tracker`
 - 正式架构：React + Tauri 2 + Rust
-- 正式版：`v0.7.9`，GitHub Latest
-- 当前开发基线：`v0.7.9`，包含 v0.7.5–v0.7.8 的全部修复与 v0.7.9 的追番总集数回填、完结自动转看过及已完结展示改进。
-- 当前维护安排（2026-12-25）：公开默认 Bangumi 反代保持 `https://sh1n.cc.cd/v0`；私人备用反代不得写入代码、文档、日志或 Release。后续不得移动已发布标签、覆盖附件或删除本机发布备份。
-- Android `versionCode`：`26`（上一正式版 `v0.7.8` 为 `25`）
+- 正式版：`v0.8.0`，GitHub Latest
+- 当前开发基线：`v0.8.0`，包含 v0.7.5–v0.7.9 的全部修复与 v0.8.0 的 Android 同步期不卡死、异步桥接解耦与 Bangumi 集数同步熔断改进。
+- 当前维护安排（2026-12-26）：公开默认 Bangumi 反代保持 `https://sh1n.cc.cd/v0`；私人备用反代不得写入代码、文档、日志或 Release。后续不得移动已发布标签、覆盖附件或删除本机发布备份。
+- Android `versionCode`：`27`（上一正式版 `v0.7.9` 为 `26`）
 - Android 正式 Release 附件 ABI：仅 `arm64-v8a`；Debug 配置仍可能包含其他 ABI，不能将正式包限制泛化到开发包
 
-候选版变更契约见 [WATCH_STATE_REGRESSIONS.md](WATCH_STATE_REGRESSIONS.md) 与
-[ANILIST_REQUEST_POLICY.md](ANILIST_REQUEST_POLICY.md)。下面的 v0.7.4 测试数量是
-已发布版本的历史验收基线，不是候选版的新验收结论。
+相关行为契约见 [WATCH_STATE_REGRESSIONS.md](WATCH_STATE_REGRESSIONS.md)、
+[ANILIST_REQUEST_POLICY.md](ANILIST_REQUEST_POLICY.md) 与
+[CATALOG_MAPPING.md](CATALOG_MAPPING.md)。
 
 Tauri 已成为正式架构。`electron/` 和 `android/` 是 v0.5 Electron/Capacitor 的回退路径，删除条件和迁移终止版本应另行规划，不能夹带在普通修改中。
 
@@ -32,7 +32,9 @@ Tauri 已成为正式架构。`electron/` 和 `android/` 是 v0.5 Electron/Capac
 | `src-tauri/src/bangumi.rs` | Bangumi API、数据模型、映射和 Token 存储契约 | Standard |
 | `src-tauri/src/mobile.rs` | Rust 到 Android 原生插件的桥接 | 现行 |
 | `src-tauri/src/mobile_state.rs` | 完整原生快照合并、设备日程与任务历史保护 | 现行 |
-| `src-tauri/src/anilist_cache.rs` | AniList 分级缓存、批量请求、去重和持久退避 | 候选版 |
+| `src-tauri/src/anilist_cache.rs` | AniList 分级缓存、批量请求、去重、`weightedScore` 与自适应限流/退避 | 现行 |
+| `src-tauri/src/catalog_mapping.rs` | 季度运行时目录关联（含 Bangumi 别名与 AniList 同义词）、旧追番恢复与总集数回填 | Standard |
+| `src-tauri/src/watch_history.rs` | 异常超前完成记录核对隔离与观看历史保护 | 现行 |
 | `src-tauri/gen/android/` | Tauri Android 工程；AlarmManager、WorkManager、通知、Keystore、WebDAV 传输 | 现行 |
 | `src-tauri/gen/android/app/src/main/java/io/anilog/android/EpisodeSchedule.java` | 可单测的逐集身份、时间精度和任务纠偏 | Standard |
 | `electron/` | v0.5 Windows Electron 实现 | 稳定版回退，保留 |
@@ -107,7 +109,7 @@ WebDAV 使用用户自己的账户，远端文件固定为 `AniLog/anilog-sync.j
 `v0.7.4` 新生成任务标记 `statusSource=airing`，不能以较新的生成时间覆盖已完成记录；
 手动完成/撤销标记 `statusSource=local`，继续按时间戳合并。Windows 与 Android 都应升级。
 两端上传前均剥离 `nextAiringEpisode`、`nextEpisode`、`nextAiringAt`、`nextEpisodeId`、
-`nextAiringPrecision`、`scheduleUpdatedAt`、`episodeSchedule` 等本机派生日程字段。
+`nextAiringPrecision`、`scheduleUpdatedAt`、`episodeSchedule`、`airingStatus` 等本机派生日程字段。
 
 Windows 启动后进行一次同步，本地变化会延迟合并，空闲时最多约 15 分钟检查一次。Windows 非密码配置存于 `webdav-tauri.json`，密码进入 Credential Manager。Android 密码进入 Android Keystore，原生层负责传输。不要在日志中打印 Authorization、完整响应文档或密码。
 
@@ -220,7 +222,7 @@ Windows Standard 与 Original 共用 bundle 输出目录，Android 两个 editio
 9. 使用 `apksigner verify --verbose --print-certs`、`aapt dump badging`、`zipalign -c -P 16 -v 4` 和 ZIP 文件清单验证签名、包名、版本、对齐和 ABI。
 10. 计算四件套 SHA-256，写入 `release-notes/vX.Y.Z.md`，再提交、打标签和创建正式 Release。
 
-当前正式包存放在本机 `release/tauri-v0.7.9/`；`release/tauri-v0.7.8/`、`release/tauri-v0.7.7/`、`release/tauri-v0.7.6/` 与历史验收包保留为备份，
+当前正式包存放在本机 `release/tauri-v0.8.0/`；`release/tauri-v0.7.9/`、`release/tauri-v0.7.8/`、`release/tauri-v0.7.7/`、`release/tauri-v0.7.6/` 与历史验收包保留为备份，
 不会上传为正式附件。安装包、签名中间产物和本地交接文件不进入 Git。
 
 虽然 Tauri 产物路径中写着 `universal`，只要构建命令带 `--target aarch64`，最终包可以且应该只有 `lib/arm64-v8a/libanilog_lib.so`；是否为单 ABI 必须看 APK 内容，不能根据目录名判断。
@@ -263,8 +265,8 @@ CI 目前只对 `main` 的 push 和目标为 `main` 的 PR 触发。迁移分支
 Android 原生构建和 JVM 测试仍需本地运行。JBR 21 下串行设置
 `ANILOG_ANDROID_EDITION=standard` / `original`，分别在 `src-tauri/gen/android/` 运行
 `.\gradlew.bat :app:testUniversalDebugUnitTest --console=plain`。不能只用 Node 回退实现测试
-代替 Rust/Java 测试。`v0.7.4` 验收基线为 Rust Standard 171 项、Original 30 项，
-Android 每个 edition 31 项、12 个 Node 脚本，以及 320/390/768/1280 宽度的布局检查。
+代替 Rust/Java 测试。`v0.8.0` 验收基线为 Rust Standard 227 项、Original 50 项，
+Android 两个 edition JVM 单元测试全部通过、15 个 Node 回归脚本，以及生产依赖 0 高危漏洞。
 
 ## 11. 发布约束
 
@@ -280,7 +282,7 @@ Android 每个 edition 31 项、12 个 Node 脚本，以及 320/390/768/1280 宽
 
 ## 12. 已知风险与后续事项
 
-- `v0.7.9`（Android `versionCode=26`）正式包含追番总集数 `episodes` 回填、完结状态展示优化与既有季度映射/请求容错修复。运行时关联、日期级展示及迁移验证契约见 [CATALOG_MAPPING.md](CATALOG_MAPPING.md)。后续换季不得靠硬编码作品/日期或重新发包更新映射解决。
+- `v0.8.0`（Android `versionCode=27`）正式包含 Android 同步期非阻塞桥接与主线程卸载、Bangumi 集数同步 3 次连续失败熔断，以及 v0.7.7–v0.7.9 的季度映射/请求容错/追番总集数回填修复。运行时关联、日期级展示及迁移验证契约见 [CATALOG_MAPPING.md](CATALOG_MAPPING.md)。后续换季不得靠硬编码作品/日期或重新发包更新映射解决。
 
 - Tauri 已成为正式架构，仍需继续收集 Windows/Android 反馈。
 - CSP 仍关闭，需另行安排双端安全加固；详见 [`REVIEW_FOLLOWUPS.md`](REVIEW_FOLLOWUPS.md)，不把历史已修复项继续当作当前故障。

@@ -12,8 +12,13 @@ final class AniListRequestPolicy {
     static final long DAY = 86400L;
     static final long MANUAL_COOLDOWN = 60L;
     static final long PRECISE_MAX_AGE = 7L * DAY;
+    static final int BANGUMI_EPISODE_FAILURE_LIMIT = 3;
 
     private AniListRequestPolicy() {}
+
+    static boolean shouldSkipLiveBangumiEpisodes(int consecutiveFailures) {
+        return consecutiveFailures >= BANGUMI_EPISODE_FAILURE_LIMIT;
+    }
 
     static int mediaId(JSONObject follow, boolean original) {
         return follow.optInt(!original && "bangumi".equals(follow.optString("source")) ? "anilistId" : "id", 0);

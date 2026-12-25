@@ -4,9 +4,9 @@
 
 ## 当前状态
 
-- 当前正式版：`v0.7.9`，使用 React + Tauri 2 + Rust，共享 Windows/Android 业务核心，GitHub Latest；Android `versionCode=26`。
-- 维护者于 2026-12-25 授权发布 `v0.7.9`（在 `v0.7.7`/`v0.7.8` 基础上自动回填已追番条目缺失的总集数 `episodes`，修复完结集勾选后未自动转“看过”与未弹打分提醒的问题，并新增本机 `airingStatus` 使「我的追番」准确展示“已完结 · 本季已播完”且不进 WebDAV）。季度运行时映射与日期展示契约见 [`docs/CATALOG_MAPPING.md`](docs/CATALOG_MAPPING.md)；换季不应依赖硬编码作品或重新发包。
-- 当前维护安排：保留 `v0.7.5`–`v0.7.8` 的同步、历史、通知、网络生命周期、运行时别名映射、AniList API 跟进与 Bangumi 请求容错加固；公开默认 Bangumi 反代仍为 `https://sh1n.cc.cd/v0`。后续工作不得移动已发布的 `v0.7.5`–`v0.7.9` 标签或覆盖附件。
+- 当前正式版：`v0.8.0`，使用 React + Tauri 2 + Rust，共享 Windows/Android 业务核心，GitHub Latest；Android `versionCode=27`。
+- 维护者于 2026-12-26 授权发布 `v0.8.0`（彻底修复 Android 端在右上角手动同步期间点击底栏切页或操作时界面的阻塞卡死问题：拆分 Android 原生桥接网络调用出 `call_lock`、将桥接/缓存相关 Tauri 命令全部改为 `async fn` 并经 `spawn_blocking` 卸载、将 `AniLogPlugin` 配置与安全存储命令移出 Android 主 UI 线程，同时为 Android Bangumi 集数同步补齐 3 次连续失败熔断与 35 秒读取超时，并修复同步完成后跨 tab 误触发季度强刷）。季度运行时映射与日期展示契约见 [`docs/CATALOG_MAPPING.md`](docs/CATALOG_MAPPING.md)；换季不应依赖硬编码作品或重新发包。
+- 当前维护安排：保留 `v0.7.5`–`v0.7.9` 的同步、历史、通知、网络生命周期、运行时别名映射、AniList API 跟进、Bangumi 请求容错加固与追番总集数回填；公开默认 Bangumi 反代仍为 `https://sh1n.cc.cd/v0`。后续工作不得移动已发布的 `v0.7.5`–`v0.8.0` 标签或覆盖附件。
 - Android 正式附件仅发布 `arm64-v8a`；Standard 与 Original 均不得回退为 universal APK。
 - `electron/` 和 `android/` 继续作为 v0.5 回退实现保留；删除旧架构必须另行规划，不得夹带在普通修改中。
 - 开始工作前先运行 `git status --short`，保留用户已有修改，不要擅自清理或重置。
@@ -46,4 +46,4 @@
 
 - 不把 WebDAV 账户、应用专用密码、签名密钥及其本机路径或用户状态提交到 Git。
 - 不自动提交、推送、合并 PR、发布 Release 或标记 Latest，除非用户明确授权。
-- 构建产物可清理，但 `release/tauri-v*` 中已有安装包（包括 `v0.7.4-rc.1` 验收包和 `v0.7.4` 正式包）是本机发布或回退备份且受 Git 忽略。删除前应再次征得用户同意。
+- 构建产物可清理，但 `release/tauri-v*` 中已有安装包（如 `v0.7.6`–`v0.8.0` 正式包与历史验收包）是本机发布或回退备份且受 Git 忽略。删除前应再次征得用户同意。

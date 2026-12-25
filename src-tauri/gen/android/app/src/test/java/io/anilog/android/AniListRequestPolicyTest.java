@@ -90,4 +90,13 @@ public class AniListRequestPolicyTest {
         assertEquals(2, response.getJSONObject(1).getInt("id"));
         assertTrue(response.getJSONObject(1).getBoolean("_missing"));
     }
+
+    @Test
+    public void bangumiEpisodeCircuitBreakerTripsAfterThreeConsecutiveFailures() {
+        assertFalse(AniListRequestPolicy.shouldSkipLiveBangumiEpisodes(0));
+        assertFalse(AniListRequestPolicy.shouldSkipLiveBangumiEpisodes(1));
+        assertFalse(AniListRequestPolicy.shouldSkipLiveBangumiEpisodes(2));
+        assertTrue(AniListRequestPolicy.shouldSkipLiveBangumiEpisodes(3));
+        assertTrue(AniListRequestPolicy.shouldSkipLiveBangumiEpisodes(5));
+    }
 }
