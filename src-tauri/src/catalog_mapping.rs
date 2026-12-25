@@ -486,7 +486,9 @@ mod tests {
             .count();
         let state = Arc::new(Mutex::new(state));
         let client = build_http_client().unwrap();
-        let base = bangumi::resolve_base_urls("");
+        let base = bangumi::resolve_base_urls(
+            &std::env::var("ANILOG_CATALOG_AUDIT_BANGUMI_BASE").unwrap_or_default(),
+        );
         let http = bangumi::HttpBangumiClient::new(client.clone(), base.clone());
         let dir = root.join("bangumi-cache");
         fs::create_dir_all(&dir).unwrap();

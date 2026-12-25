@@ -32,18 +32,18 @@ Local-first anime schedule, notification, episode task manager, optional Bangumi
 
 前往 [GitHub Releases](https://github.com/SH1N15/anilog-tracker/releases) 下载需要的版本：
 
-### 正式版 v0.7.7
+### 正式版 v0.7.8
 
-`v0.7.7` 是当前稳定版，请根据平台和 edition 下载对应安装包：
+`v0.7.8` 是当前稳定版，请根据平台和 edition 下载对应安装包：
 
-- [`AniLog-Windows-v0.7.7-x64-setup.exe`](https://github.com/SH1N15/anilog-tracker/releases/download/v0.7.7/AniLog-Windows-v0.7.7-x64-setup.exe)：Windows 标准版
-- [`AniLog-Original-Windows-v0.7.7-x64-setup.exe`](https://github.com/SH1N15/anilog-tracker/releases/download/v0.7.7/AniLog-Original-Windows-v0.7.7-x64-setup.exe)：Windows 原名版
-- [`AniLog-Android-v0.7.7-arm64-v8a.apk`](https://github.com/SH1N15/anilog-tracker/releases/download/v0.7.7/AniLog-Android-v0.7.7-arm64-v8a.apk)：Android 标准版，仅支持 arm64-v8a
-- [`AniLog-Original-Android-v0.7.7-arm64-v8a.apk`](https://github.com/SH1N15/anilog-tracker/releases/download/v0.7.7/AniLog-Original-Android-v0.7.7-arm64-v8a.apk)：Android 原名版，仅支持 arm64-v8a
+- [`AniLog-Windows-v0.7.8-x64-setup.exe`](https://github.com/SH1N15/anilog-tracker/releases/download/v0.7.8/AniLog-Windows-v0.7.8-x64-setup.exe)：Windows 标准版
+- [`AniLog-Original-Windows-v0.7.8-x64-setup.exe`](https://github.com/SH1N15/anilog-tracker/releases/download/v0.7.8/AniLog-Original-Windows-v0.7.8-x64-setup.exe)：Windows 原名版
+- [`AniLog-Android-v0.7.8-arm64-v8a.apk`](https://github.com/SH1N15/anilog-tracker/releases/download/v0.7.8/AniLog-Android-v0.7.8-arm64-v8a.apk)：Android 标准版，仅支持 arm64-v8a
+- [`AniLog-Original-Android-v0.7.8-arm64-v8a.apk`](https://github.com/SH1N15/anilog-tracker/releases/download/v0.7.8/AniLog-Original-Android-v0.7.8-arm64-v8a.apk)：Android 原名版，仅支持 arm64-v8a
 
-`v0.7.7` 修复部分季度番剧因主标题与 AniList 存在细微差异而长期停留在“首播日期 · 时刻待定”的问题（季度运行时匹配补齐 Bangumi 别名与 AniList 同义词精确核验，升级后自动后台刷新旧缓存），并跟进 AniList 近期 API 变更（改用 `weightedScore`、`hasNextPage` 分页早停节省限流额度、`X-RateLimit-*` 响应头自适应保护）及依赖安全更新。完整变化和 SHA-256 见 [发布说明](release-notes/v0.7.7.md)。
+`v0.7.8` 在 `v0.7.7` 补齐季度别名/同义词精确匹配与 AniList API 变更跟进的基础上，进一步加固 Bangumi 高延迟与 504 场景下的请求耐受度（35 秒客户端超时与规范 UA、季度单月串行翻页、瞬态重试与 `/v0/search/subjects` 自动回退、追番逐集连续超时熔断，以及缓存升级同步刷新 AniList 同义词）。完整变化和 SHA-256 见 [发布说明](release-notes/v0.7.8.md)。
 
-**请同时升级 Windows 和 Android 对应版本**，让两端使用一致的同步、任务和观看历史规则。安装前备份 Windows 安装目录中的 `data`，退出包括托盘在内的电脑端程序后覆盖安装；Android 直接覆盖安装，不要先卸载。正式版 Android `versionCode=24`，可覆盖 `v0.7.6` 及更早正式版。
+**请同时升级 Windows 和 Android 对应版本**，让两端使用一致的同步、任务和观看历史规则。安装前备份 Windows 安装目录中的 `data`，退出包括托盘在内的电脑端程序后覆盖安装；Android 直接覆盖安装，不要先卸载。正式版 Android `versionCode=25`，可覆盖 `v0.7.7` 及更早正式版。
 
 - 支持 Windows 10/11 x64，以及使用 arm64-v8a 的 Android 7.0 或更高版本
 - 番剧日程需要网络连接；标准版的在线中文标题查询还会访问 Bangumi API 或配置的反代
@@ -87,7 +87,7 @@ npm run tauri:dev
 npm run tauri:dev:original
 ```
 
-`v0.7.7` 是当前 Tauri 2 正式版。共享 React 界面与 Rust 核心；旧 Electron/Capacitor 代码暂时保留为回退路径。仅预览界面可使用 `npm run dev:tauri:web`；旧 `npm run dev` 启动的是 Electron 回退实现。Android 构建使用 JBR/JDK 21。当前状态、构建命令和回归重点见 [docs/TAURI_MIGRATION.md](docs/TAURI_MIGRATION.md)。
+`v0.7.8` 是当前 Tauri 2 正式版。共享 React 界面与 Rust 核心；旧 Electron/Capacitor 代码暂时保留为回退路径。仅预览界面可使用 `npm run dev:tauri:web`；旧 `npm run dev` 启动的是 Electron 回退实现。Android 构建使用 JBR/JDK 21。当前状态、构建命令和回归重点见 [docs/TAURI_MIGRATION.md](docs/TAURI_MIGRATION.md)。
 
 完整的环境配置、构建和测试说明见 [CONTRIBUTING.md](CONTRIBUTING.md)，维护者发布版本时请参考 [docs/RELEASING.md](docs/RELEASING.md)。
 

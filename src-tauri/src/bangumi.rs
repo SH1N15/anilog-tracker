@@ -1605,12 +1605,17 @@ impl HttpBangumiClient {
         }
     }
 
-    /// 自带 reqwest Client 的构造：UA `AniLog Tauri/<CARGO_PKG_VERSION>`，
-    /// 整体超时 15s（与 lib.rs 主客户端一致，防止无超时挂起）。
+    /// 自带 reqwest Client 的构造：UA `AniLog Tauri/<CARGO_PKG_VERSION> (https://github.com/SH1N15/anilog-tracker)`，
+    /// 整体超时 35s（连接超时 15s，与 lib.rs 主客户端一致）。
     pub fn with_base(base: BangumiBaseUrls) -> reqwest::Result<Self> {
         let builder = reqwest::Client::builder()
-            .user_agent(concat!("AniLog Tauri/", env!("CARGO_PKG_VERSION")))
-            .timeout(std::time::Duration::from_secs(15));
+            .user_agent(concat!(
+                "AniLog Tauri/",
+                env!("CARGO_PKG_VERSION"),
+                " (https://github.com/SH1N15/anilog-tracker)"
+            ))
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(35));
         // Unit-test mock servers must not be redirected through a developer's
         // system proxy; the production AppContext client keeps proxy discovery.
         #[cfg(test)]
@@ -1751,6 +1756,28 @@ impl HttpBangumiClient {
     ) -> Result<Paged<BangumiSubject>, BangumiApiError> {
         let url = season_subjects_url(&self.base, year, month, limit, offset);
         self.send_json(reqwest::Method::GET, &url, None, None).await
+    }
+
+    /// `POST {v0}/search/subjects?limit=&offset=` 按季度放送日期范围检索动漫条目。
+    /// 当 `GET /v0/subjects` 因源站慢查询超时或反代 504 不可用时作为自动回退通道。
+    pub async fn search_season_subjects(
+        &self,
+        start_date: &str,
+        end_date_exclusive: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Paged<BangumiSubject>, BangumiApiError> {
+        let capped = limit.clamp(1, 20);
+        let url = format!("{}/search/subjects?limit={capped}&offset={offset}", self.base.v0);
+        let body = serde_json::json!({
+            "keyword": "",
+            "filter": {
+                "type": [2],
+                "air_date": [format!(">={start_date}"), format!("<{end_date_exclusive}")]
+            }
+        });
+        self.send_json(reqwest::Method::POST, &url, None, Some(&body))
+            .await
     }
 
     /// `GET {v0}/subjects/{id}`（公开端点）。

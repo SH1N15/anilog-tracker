@@ -122,8 +122,13 @@ fn now_millis() -> i64 {
 /// after the user switches VPN or proxy settings while AniLog is running.
 fn build_http_client() -> anyhow::Result<reqwest::Client> {
     reqwest::Client::builder()
-        .user_agent(concat!("AniLog Tauri/", env!("CARGO_PKG_VERSION")))
-        .timeout(std::time::Duration::from_secs(15))
+        .user_agent(concat!(
+            "AniLog Tauri/",
+            env!("CARGO_PKG_VERSION"),
+            " (https://github.com/SH1N15/anilog-tracker)"
+        ))
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(35))
         .build()
         .context("cannot build HTTP client")
 }
@@ -2672,6 +2677,7 @@ async fn fetch_season_bangumi_chain_with_policy(
     force: bool,
 ) -> SeasonFetch {
     let cache_path = cache_dir.join(format!("{year}-{season}.json"));
+    let upgrading = bangumi_season_needs_upgrade(&cache_path);
     // 1. 缓存命中（TTL 24h）：直接返回。
     if let Some((anime, fetched_at)) = read_bangumi_season_cache(&cache_path, false) {
         let today = Local::now();
@@ -2680,10 +2686,7 @@ async fn fetch_season_bangumi_chain_with_policy(
         } else {
             season_cache_ttl_millis(season, year, i64::from(today.year()), today.month())
         };
-        if now_millis() >= fetched_at
-            && now_millis() - fetched_at < ttl
-            && !bangumi_season_needs_upgrade(&cache_path)
-        {
+        if now_millis() >= fetched_at && now_millis() - fetched_at < ttl && !upgrading {
             return SeasonFetch::Bangumi {
                 anime: normalize_season_anime_episode_authority(cache_dir, anime, now_seconds()),
                 fetched_at,
@@ -2726,7 +2729,7 @@ async fn fetch_season_bangumi_chain_with_policy(
                         root,
                         season,
                         year,
-                        force,
+                        force || upgrading,
                         false,
                     )
                     .await
@@ -2786,25 +2789,56 @@ async fn fetch_season_bangumi_chain_with_policy(
     }
 }
 
-/// 单个月份的分页拉取（每月最多 10 页；月内串行翻页）。
+#[cfg(feature = "standard")]
+fn is_transient_bangumi_error(error: &bangumi::BangumiApiError) -> bool {
+    matches!(
+        error,
+        bangumi::BangumiApiError::Timeout
+            | bangumi::BangumiApiError::Network(_)
+            | bangumi::BangumiApiError::ServerError(502 | 503 | 504)
+    )
+}
+
+/// 单个月份的分页拉取（每月最多 10 页；月内串行翻页，对瞬态超时/502/503/504 最多重试 1 次）。
 #[cfg(feature = "standard")]
 async fn fetch_season_month_subjects(
     http: &bangumi::HttpBangumiClient,
     year: i64,
     month: u32,
-) -> Result<Vec<bangumi::BangumiSubject>, String> {
+) -> Result<Vec<bangumi::BangumiSubject>, bangumi::BangumiApiError> {
     let mut subjects = Vec::new();
     let mut offset = 0u32;
-    for _ in 0..BANGUMI_SEASON_MAX_PAGES_PER_MONTH {
-        let page = http
-            .get_season_subjects(
-                year as u32,
-                month,
-                bangumi::SEASON_SUBJECTS_LIMIT_MAX,
-                offset,
-            )
-            .await
-            .map_err(|error| error.to_string())?;
+    for page_index in 0..BANGUMI_SEASON_MAX_PAGES_PER_MONTH {
+        if page_index > 0 && !cfg!(test) {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        let mut attempt = 0u32;
+        let page = loop {
+            match http
+                .get_season_subjects(
+                    year as u32,
+                    month,
+                    bangumi::SEASON_SUBJECTS_LIMIT_MAX,
+                    offset,
+                )
+                .await
+            {
+                Ok(page) => break page,
+                Err(error) if attempt < 1 && is_transient_bangumi_error(&error) => {
+                    attempt += 1;
+                    let delay = if cfg!(test) {
+                        std::time::Duration::from_millis(10)
+                    } else {
+                        std::time::Duration::from_millis(1_000)
+                    };
+                    warn!(
+                        "Bangumi 季度页拉取瞬态失败（{year}-{month:02} offset={offset}，第 {attempt} 次重试）：{error}"
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+                Err(error) => return Err(error),
+            }
+        };
         let count = page.data.len() as u32;
         subjects.extend(page.data);
         if count == 0 {
@@ -2821,57 +2855,110 @@ async fn fetch_season_month_subjects(
     Ok(subjects)
 }
 
-/// `GET {v0}/subjects?type=2&year&month&limit=50&offset=`：该季 3 个月**并发**
-/// 拉取（问题 D：tokio::join! 三月并行，由 HttpBangumiClient 内部
-/// Semaphore(2) 全局限流，并发不超 2），每月内串行翻页；按 subjectId 合并
-/// 去重（跨月边界条目去重）。任一月失败 → 整季失败（走 stale 兜底）。
+#[cfg(feature = "standard")]
+fn season_date_bounds(season: &str, year: i64) -> (String, String) {
+    let [start_month, _, _] = bangumi::season_months(season);
+    let (end_year, end_month) = if start_month + 3 > 12 {
+        (year + 1, 1)
+    } else {
+        (year, start_month + 3)
+    };
+    (
+        format!("{year:04}-{start_month:02}-01"),
+        format!("{end_year:04}-{end_month:02}-01"),
+    )
+}
+
+#[cfg(feature = "standard")]
+async fn fetch_season_subjects_via_search(
+    http: &bangumi::HttpBangumiClient,
+    season: &str,
+    year: i64,
+) -> Result<Vec<bangumi::BangumiSubject>, String> {
+    const SEARCH_PAGE_LIMIT: u32 = 20;
+    const MAX_SEARCH_PAGES: u32 = 25;
+    let (start_date, end_date) = season_date_bounds(season, year);
+    let mut subjects = Vec::new();
+    let mut seen: HashSet<i64> = HashSet::new();
+    let mut offset = 0u32;
+    for page_index in 0..MAX_SEARCH_PAGES {
+        if page_index > 0 && !cfg!(test) {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        let mut attempt = 0u32;
+        let page = loop {
+            match http
+                .search_season_subjects(&start_date, &end_date, SEARCH_PAGE_LIMIT, offset)
+                .await
+            {
+                Ok(page) => break page,
+                Err(error) if attempt < 2 && is_transient_bangumi_error(&error) => {
+                    attempt += 1;
+                    let delay = if cfg!(test) {
+                        std::time::Duration::from_millis(10)
+                    } else {
+                        std::time::Duration::from_millis(1_000 * u64::from(attempt))
+                    };
+                    warn!(
+                        "Bangumi 搜索季度页瞬态失败（{season} {year} offset={offset}，第 {attempt} 次重试）：{error}"
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        };
+        let count = page.data.len() as u32;
+        for subject in page.data {
+            if seen.insert(subject.id) {
+                subjects.push(subject);
+            }
+        }
+        if count == 0 {
+            break;
+        }
+        offset += count;
+        if page.total > 0 && offset >= page.total {
+            break;
+        }
+        if count < SEARCH_PAGE_LIMIT {
+            break;
+        }
+    }
+    Ok(subjects)
+}
+
+/// `GET {v0}/subjects?type=2&year&month&limit=50&offset=`：该季 3 个月串行拉取，
+/// 降低弱网/反代高延迟下并发重查询导致的 504 拥堵；若主接口遇超时/网络/5xx，
+/// 自动回退至 `POST {v0}/search/subjects` 按季度日期范围检索（走搜索索引）。
 #[cfg(feature = "standard")]
 async fn fetch_season_bangumi_subjects(
     http: &bangumi::HttpBangumiClient,
     season: &str,
     year: i64,
 ) -> Result<Vec<bangumi::BangumiSubject>, String> {
-    let [month_a, month_b, month_c] = bangumi::season_months(season);
-    let mut results: [Option<Result<Vec<bangumi::BangumiSubject>, String>>; 3] = [None, None, None];
-    // 三月并行（tokio 未启用 macros feature，手写 poll 连接；均共享 &http，
-    // 由 HttpBangumiClient 内部 Semaphore(2) 限流）。
-    let mut future_a = std::pin::pin!(fetch_season_month_subjects(http, year, month_a));
-    let mut future_b = std::pin::pin!(fetch_season_month_subjects(http, year, month_b));
-    let mut future_c = std::pin::pin!(fetch_season_month_subjects(http, year, month_c));
-    let joined = std::future::poll_fn(|cx| {
-        if results[0].is_none() {
-            if let std::task::Poll::Ready(value) = future_a.as_mut().poll(cx) {
-                results[0] = Some(value);
-            }
-        }
-        if results[1].is_none() {
-            if let std::task::Poll::Ready(value) = future_b.as_mut().poll(cx) {
-                results[1] = Some(value);
-            }
-        }
-        if results[2].is_none() {
-            if let std::task::Poll::Ready(value) = future_c.as_mut().poll(cx) {
-                results[2] = Some(value);
-            }
-        }
-        if results.iter().all(Option::is_some) {
-            let values: Vec<_> = results
-                .iter_mut()
-                .map(|slot| slot.take().expect("joined month result"))
-                .collect();
-            std::task::Poll::Ready(values)
-        } else {
-            std::task::Poll::Pending
-        }
-    })
-    .await;
     let mut subjects = Vec::new();
     let mut seen: HashSet<i64> = HashSet::new();
-    for result in joined {
-        for subject in result? {
-            if seen.insert(subject.id) {
-                subjects.push(subject);
+    for (index, month) in bangumi::season_months(season).into_iter().enumerate() {
+        if index > 0 && !cfg!(test) {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        match fetch_season_month_subjects(http, year, month).await {
+            Ok(month_subjects) => {
+                for subject in month_subjects {
+                    if seen.insert(subject.id) {
+                        subjects.push(subject);
+                    }
+                }
             }
+            Err(error) if is_transient_bangumi_error(&error) => {
+                warn!(
+                    "Bangumi /v0/subjects 季度拉取失败（{season} {year}）：{error}；尝试 /v0/search/subjects 回退"
+                );
+                return fetch_season_subjects_via_search(http, season, year)
+                    .await
+                    .map_err(|_| error.to_string());
+            }
+            Err(error) => return Err(error.to_string()),
         }
     }
     Ok(subjects)
@@ -4710,7 +4797,8 @@ async fn load_bangumi_episode_records(
     subject_id: i64,
     now: i64,
     force: bool,
-) -> Option<Vec<bangumi::BangumiEpisode>> {
+    skip_network: bool,
+) -> (Option<Vec<bangumi::BangumiEpisode>>, Option<bool>) {
     if let Some(records) = bangumi_episode_records_from_cache(
         &bangumi_cache_dir(context),
         subject_id,
@@ -4721,7 +4809,18 @@ async fn load_bangumi_episode_records(
             BANGUMI_EPISODES_CACHE_TTL_SECONDS
         },
     ) {
-        return Some(records);
+        return (Some(records), None);
+    }
+    if skip_network {
+        return (
+            bangumi_episode_records_from_cache(
+                &bangumi_cache_dir(context),
+                subject_id,
+                now,
+                i64::MAX,
+            ),
+            None,
+        );
     }
     match client
         .get_subject_episodes(subject_id, bangumi::SUBJECT_EPISODES_LIMIT_MAX, 0)
@@ -4731,15 +4830,19 @@ async fn load_bangumi_episode_records(
             let path = bangumi_cache_dir(context).join(format!("episodes-{subject_id}.json"));
             let _ = fs::create_dir_all(path.parent().unwrap_or_else(|| Path::new(".")));
             let _ = fs::write(path, json!({"fetchedAt": now, "paged": paged}).to_string());
-            Some(paged.data)
+            (Some(paged.data), Some(true))
         }
         Err(error) => {
             warn!("Bangumi episode 列表读取失败（subject {subject_id}）：{error}");
-            bangumi_episode_records_from_cache(
-                &bangumi_cache_dir(context),
-                subject_id,
-                now,
-                i64::MAX,
+            let transient = is_transient_bangumi_error(&error);
+            (
+                bangumi_episode_records_from_cache(
+                    &bangumi_cache_dir(context),
+                    subject_id,
+                    now,
+                    i64::MAX,
+                ),
+                Some(!transient),
             )
         }
     }
@@ -5272,14 +5375,36 @@ async fn apply_bangumi_episode_authority_with_client(
         .map(|state| value_bool(state["settings"].get("createWatchTasks")))
         .unwrap_or(false);
     let mut changed = false;
+    let mut consecutive_transient_failures = 0u32;
+    let mut network_requests = 0u32;
     for entry in entries {
         let subject_id = value_i64(entry.get("id"));
         if subject_id <= 0 {
             continue;
         }
-        let Some(records) =
-            load_bangumi_episode_records(context, http, subject_id, now, force).await
-        else {
+        let skip_network = consecutive_transient_failures >= 3;
+        if !skip_network && network_requests > 0 && !cfg!(test) {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        let (records, network_outcome) =
+            load_bangumi_episode_records(context, http, subject_id, now, force, skip_network).await;
+        match network_outcome {
+            Some(true) => {
+                network_requests += 1;
+                consecutive_transient_failures = 0;
+            }
+            Some(false) => {
+                network_requests += 1;
+                consecutive_transient_failures += 1;
+                if consecutive_transient_failures == 3 {
+                    warn!(
+                        "Bangumi episode 连续 3 次网络/超时失败，本轮剩余条目暂用本地缓存"
+                    );
+                }
+            }
+            None => {}
+        }
+        let Some(records) = records else {
             continue;
         };
         #[cfg(all(feature = "standard", not(target_os = "android")))]
@@ -16356,12 +16481,53 @@ mod tests {
             .expect("tokio test runtime")
             .block_on(fetch_season_bangumi_subjects(&http, "SUMMER", 2026))
             .expect("season subjects");
-        // 三个月各 1 条 → 合并 3 条；并发不超过 HttpBangumiClient 的
-        // Semaphore(2)，且确实发生了并行（≥2）。
+        // 三个月各 1 条 → 合并 3 条；串行拉取避免弱网/反代高延迟下并发重查询拥堵。
         assert_eq!(subjects.len(), 3);
         let max = max_in_flight.load(Ordering::SeqCst);
-        assert!(max >= 2, "三月应并行拉取（观察最大并发 {max}）");
-        assert!(max <= 2, "并发不得超过 Semaphore(2)（观察 {max}）");
+        assert_eq!(max, 1, "三月应串行拉取以降低反代/源站拥堵（观察最大并发 {max}）");
+    }
+
+    #[cfg(feature = "standard")]
+    #[test]
+    fn fetch_season_bangumi_subjects_falls_back_to_search_on_504() {
+        use crate::bangumi::test_support::MockBangumiServer;
+
+        let server = MockBangumiServer::spawn(Arc::new(|method, target, _headers, body| {
+            if method == "GET" && target.starts_with("/v0/subjects?") {
+                return (
+                    504,
+                    vec![],
+                    r#"{"error":"upstream_timeout","message":"Bangumi upstream timed out"}"#
+                        .into(),
+                );
+            }
+            if method == "POST" && target.starts_with("/v0/search/subjects?") {
+                let req: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                assert_eq!(req["filter"]["air_date"], json!([">=2026-10-01", "<2027-01-01"]));
+                return (
+                    200,
+                    vec![],
+                    json!({
+                        "total": 1,
+                        "limit": 20,
+                        "offset": 0,
+                        "data": [bangumi_season_subject(584847, "TV")]
+                    })
+                    .to_string(),
+                );
+            }
+            (404, vec![], "{}".into())
+        }));
+
+        let http = bangumi::HttpBangumiClient::with_base(bangumi_test_base(&server.url())).unwrap();
+        let subjects = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio test runtime")
+            .block_on(fetch_season_bangumi_subjects(&http, "FALL", 2026))
+            .expect("search fallback subjects");
+        assert_eq!(subjects.len(), 1);
+        assert_eq!(subjects[0].id, 584847);
     }
 
     // -- 验收第 2 轮修复回归测试 ------------------------------------------------
