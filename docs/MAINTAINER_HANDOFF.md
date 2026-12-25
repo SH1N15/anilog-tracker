@@ -2,7 +2,7 @@
 
 本文档面向后续维护者和 AI，记录项目事实、关键行为和发布约束。它不是用户使用手册，也不包含任何密码、密钥或账户信息。
 
-> `v0.7.8` 在 `v0.7.7` 的季度别名/同义词精确匹配与 AniList API 变更跟进基础上，加固 Bangumi 请求策略（35 秒客户端总超时与规范 UA、季度单月串行翻页与瞬态 502/503/504 重试及 `/v0/search/subjects` 自动回退、追番逐集连续 3 次瞬态超时熔断，以及缓存版本升级时同步刷新 AniList `synonyms`）。维护者于 2026-12-25 授权打包并发布 `v0.7.8`（Android `versionCode=25`）。Standard 仍由 Bangumi 确认逐集身份，AniList 补充精确时间；目录日期不创建任务或精确提醒。
+> `v0.7.9` 在 `v0.7.8` 基础上自动回填已追番条目缺失的总集数 `episodes`（使完结集勾选后稳定触发自动转“看过”与评分横幅），并引入本机 `airingStatus` 字段优化「我的追番」已完结展示（WebDAV 剥离）。维护者于 2026-12-25 授权打包并发布 `v0.7.9`（Android `versionCode=26`）。Standard 仍由 Bangumi 确认逐集身份，AniList 补充精确时间；目录日期不创建任务或精确提醒。
 
 ## 1. 项目现状
 
@@ -10,10 +10,10 @@ AniLog 是本地优先的 Windows/Android 追番工具，提供季度新番、�
 
 - 仓库：`https://github.com/SH1N15/anilog-tracker`
 - 正式架构：React + Tauri 2 + Rust
-- 正式版：`v0.7.8`，GitHub Latest
-- 当前开发基线：`v0.7.8`，包含 v0.7.5–v0.7.7 的同步/通知/季度映射/AniList API 跟进，以及 v0.7.8 的 Bangumi 高延迟与 504 容错加固。
+- 正式版：`v0.7.9`，GitHub Latest
+- 当前开发基线：`v0.7.9`，包含 v0.7.5–v0.7.8 的全部修复与 v0.7.9 的追番总集数回填、完结自动转看过及已完结展示改进。
 - 当前维护安排（2026-12-25）：公开默认 Bangumi 反代保持 `https://sh1n.cc.cd/v0`；私人备用反代不得写入代码、文档、日志或 Release。后续不得移动已发布标签、覆盖附件或删除本机发布备份。
-- Android `versionCode`：`25`（上一正式版 `v0.7.7` 为 `24`）
+- Android `versionCode`：`26`（上一正式版 `v0.7.8` 为 `25`）
 - Android 正式 Release 附件 ABI：仅 `arm64-v8a`；Debug 配置仍可能包含其他 ABI，不能将正式包限制泛化到开发包
 
 候选版变更契约见 [WATCH_STATE_REGRESSIONS.md](WATCH_STATE_REGRESSIONS.md) 与
@@ -220,7 +220,7 @@ Windows Standard 与 Original 共用 bundle 输出目录，Android 两个 editio
 9. 使用 `apksigner verify --verbose --print-certs`、`aapt dump badging`、`zipalign -c -P 16 -v 4` 和 ZIP 文件清单验证签名、包名、版本、对齐和 ABI。
 10. 计算四件套 SHA-256，写入 `release-notes/vX.Y.Z.md`，再提交、打标签和创建正式 Release。
 
-当前正式包存放在本机 `release/tauri-v0.7.8/`；`release/tauri-v0.7.7/`、`release/tauri-v0.7.6/` 与历史验收包保留为备份，
+当前正式包存放在本机 `release/tauri-v0.7.9/`；`release/tauri-v0.7.8/`、`release/tauri-v0.7.7/`、`release/tauri-v0.7.6/` 与历史验收包保留为备份，
 不会上传为正式附件。安装包、签名中间产物和本地交接文件不进入 Git。
 
 虽然 Tauri 产物路径中写着 `universal`，只要构建命令带 `--target aarch64`，最终包可以且应该只有 `lib/arm64-v8a/libanilog_lib.so`；是否为单 ABI 必须看 APK 内容，不能根据目录名判断。
@@ -280,7 +280,7 @@ Android 每个 edition 31 项、12 个 Node 脚本，以及 320/390/768/1280 宽
 
 ## 12. 已知风险与后续事项
 
-- `v0.7.8`（Android `versionCode=25`）正式包含季度别名/同义词精确匹配、AniList API 变更跟进与 Bangumi 请求容错加固。运行时关联、日期级展示及迁移验证契约见 [CATALOG_MAPPING.md](CATALOG_MAPPING.md)。后续换季不得靠硬编码作品/日期或重新发包更新映射解决。
+- `v0.7.9`（Android `versionCode=26`）正式包含追番总集数 `episodes` 回填、完结状态展示优化与既有季度映射/请求容错修复。运行时关联、日期级展示及迁移验证契约见 [CATALOG_MAPPING.md](CATALOG_MAPPING.md)。后续换季不得靠硬编码作品/日期或重新发包更新映射解决。
 
 - Tauri 已成为正式架构，仍需继续收集 Windows/Android 反馈。
 - CSP 仍关闭，需另行安排双端安全加固；详见 [`REVIEW_FOLLOWUPS.md`](REVIEW_FOLLOWUPS.md)，不把历史已修复项继续当作当前故障。

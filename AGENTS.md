@@ -4,9 +4,9 @@
 
 ## 当前状态
 
-- 当前正式版：`v0.7.8`，使用 React + Tauri 2 + Rust，共享 Windows/Android 业务核心，GitHub Latest；Android `versionCode=25`。
-- 维护者于 2026-12-25 授权发布 `v0.7.8`（继 `v0.7.7` 后加固 Bangumi 请求耐受度：35 秒总超时 + 规范 UA、季度单月串行翻页 + 瞬态重试 + `/v0/search/subjects` 自动回退、追番逐集连续 3 次超时/5xx 熔断，以及 `catalogRevision` 升级时同步刷新 AniList `synonyms` 缓存）。季度运行时映射与日期展示契约见 [`docs/CATALOG_MAPPING.md`](docs/CATALOG_MAPPING.md)；换季不应依赖硬编码作品或重新发包。
-- 当前维护安排：保留 `v0.7.5` / `v0.7.6` / `v0.7.7` 的同步、历史、通知、网络生命周期、运行时别名映射与 AniList API 变更跟进；公开默认 Bangumi 反代仍为 `https://sh1n.cc.cd/v0`。后续工作不得移动已发布的 `v0.7.5` / `v0.7.6` / `v0.7.7` / `v0.7.8` 标签或覆盖附件。
+- 当前正式版：`v0.7.9`，使用 React + Tauri 2 + Rust，共享 Windows/Android 业务核心，GitHub Latest；Android `versionCode=26`。
+- 维护者于 2026-12-25 授权发布 `v0.7.9`（在 `v0.7.7`/`v0.7.8` 基础上自动回填已追番条目缺失的总集数 `episodes`，修复完结集勾选后未自动转“看过”与未弹打分提醒的问题，并新增本机 `airingStatus` 使「我的追番」准确展示“已完结 · 本季已播完”且不进 WebDAV）。季度运行时映射与日期展示契约见 [`docs/CATALOG_MAPPING.md`](docs/CATALOG_MAPPING.md)；换季不应依赖硬编码作品或重新发包。
+- 当前维护安排：保留 `v0.7.5`–`v0.7.8` 的同步、历史、通知、网络生命周期、运行时别名映射、AniList API 跟进与 Bangumi 请求容错加固；公开默认 Bangumi 反代仍为 `https://sh1n.cc.cd/v0`。后续工作不得移动已发布的 `v0.7.5`–`v0.7.9` 标签或覆盖附件。
 - Android 正式附件仅发布 `arm64-v8a`；Standard 与 Original 均不得回退为 universal APK。
 - `electron/` 和 `android/` 继续作为 v0.5 回退实现保留；删除旧架构必须另行规划，不得夹带在普通修改中。
 - 开始工作前先运行 `git status --short`，保留用户已有修改，不要擅自清理或重置。

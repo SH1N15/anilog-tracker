@@ -247,34 +247,46 @@ fn apply_catalog_selected(state: &mut Value, anime: &[Value], only: Option<&Hash
     for item in anime {
         let subject = value_i64(item.get("bangumiSubjectId"));
         let aid = value_i64(item.get("anilistId"));
-        if subject <= 0 || aid <= 0 {
+        if subject <= 0 {
             continue;
         }
-        if only.is_some_and(|ids| !ids.contains(&subject) && !ids.contains(&aid)) {
+        if only.is_some_and(|ids| !ids.contains(&subject) && (aid <= 0 || !ids.contains(&aid))) {
             continue;
         }
-        let old = state["following"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|entry| {
-                value_i64(entry.get("id")) == aid
-                    && eligible(entry)
-                    && same_work(entry, item)
-                    && (value_i64(entry.get("bangumiId")) <= 0
-                        || value_i64(entry.get("bangumiId")) == subject)
-            });
-        if old.is_some() {
-            changed |= bind_verified(state, aid, subject);
+        if aid > 0 {
+            let old = state["following"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|entry| {
+                    value_i64(entry.get("id")) == aid
+                        && eligible(entry)
+                        && same_work(entry, item)
+                        && (value_i64(entry.get("bangumiId")) <= 0
+                            || value_i64(entry.get("bangumiId")) == subject)
+                });
+            if old.is_some() {
+                changed |= bind_verified(state, aid, subject);
+            }
         }
+        let item_episodes = value_i64(item.get("episodes"));
+        let item_status = value_string(item.get("status"));
         for entry in state["following"].as_array_mut().into_iter().flatten() {
-            if entry["source"] == "bangumi"
-                && value_i64(entry.get("id")) == subject
-                && value_i64(entry.get("anilistId")) <= 0
-                && same_work(entry, item)
-            {
+            if entry["source"] != "bangumi" || value_i64(entry.get("id")) != subject {
+                continue;
+            }
+            if aid > 0 && value_i64(entry.get("anilistId")) <= 0 && same_work(entry, item) {
                 entry["anilistId"] = json!(aid);
                 entry["syncUpdatedAt"] = json!(now_millis());
+                changed = true;
+            }
+            if value_i64(entry.get("episodes")) <= 0 && item_episodes > 0 {
+                entry["episodes"] = json!(item_episodes);
+                entry["syncUpdatedAt"] = json!(now_millis());
+                changed = true;
+            }
+            if !item_status.is_empty() && value_string(entry.get("airingStatus")) != item_status {
+                entry["airingStatus"] = json!(item_status);
                 changed = true;
             }
         }

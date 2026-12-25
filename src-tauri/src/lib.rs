@@ -1952,6 +1952,7 @@ fn document_from_state(state: &mut Value) -> Value {
                 "nextAiringPrecision",
                 "scheduleUpdatedAt",
                 "episodeSchedule",
+                "airingStatus",
             ] {
                 object.remove(key);
             }
@@ -2128,6 +2129,7 @@ fn merge_document_into_state(
                     "nextAiringPrecision",
                     "scheduleUpdatedAt",
                     "episodeSchedule",
+                    "airingStatus",
                 ] {
                     if let Some(value) = snapshot.get(key) {
                         item[key] = value.clone();
@@ -5204,6 +5206,22 @@ fn apply_bangumi_episode_records_to_state(
             item["nextAiringEpisode"] = desired_next;
             changed = true;
         }
+        if value_i64(item.get("episodes")) <= 0
+            && item["nextAiringEpisode"].is_null()
+            && value_string(item.get("airingStatus")) == "FINISHED"
+        {
+            let regular_count = records
+                .iter()
+                .filter(|record| record.id > 0 && record.ep_type == 0)
+                .filter_map(bangumi_sync::episode_number)
+                .collect::<HashSet<_>>()
+                .len() as i64;
+            if regular_count > 0 {
+                item["episodes"] = json!(regular_count);
+                item["syncUpdatedAt"] = json!(now_millis());
+                changed = true;
+            }
+        }
     }
     let title = value_string(entry.get("displayTitle"));
     let cover = value_string(entry.get("coverImage"));
@@ -6203,6 +6221,27 @@ fn apply_anilist_snapshots(
         .collect();
     let mut events = Vec::new();
     for (&id, snapshot) in &batch.snapshots {
+        if snapshot.media.is_object() {
+            let media_status = value_string(snapshot.media.get("status"));
+            let media_episodes = value_i64(snapshot.media.get("episodes"));
+            for entry in state["following"].as_array_mut().into_iter().flatten() {
+                if anilist_cache::media_id(entry, original) != Some(id) {
+                    continue;
+                }
+                if !media_status.is_empty()
+                    && value_string(entry.get("airingStatus")) != media_status
+                {
+                    entry["airingStatus"] = json!(media_status);
+                }
+                if (original || entry["source"] != "bangumi")
+                    && value_i64(entry.get("episodes")) <= 0
+                    && media_episodes > 0
+                {
+                    entry["episodes"] = json!(media_episodes);
+                    entry["syncUpdatedAt"] = json!(now_millis());
+                }
+            }
+        }
         if !snapshot.precise(now) {
             continue;
         }
@@ -7615,6 +7654,16 @@ mod bangumi_sync {
         else {
             return;
         };
+        if value_i64(entry.get("episodes")) <= 0 {
+            if let Some(eps) = collection
+                .subject
+                .as_ref()
+                .and_then(|subject| subject.eps)
+                .filter(|eps| *eps > 0)
+            {
+                entry["episodes"] = json!(i64::from(eps));
+            }
+        }
         if let Some(status) = bangumi::collection_status_name(collection.collection_type) {
             entry["bangumiStatus"] = json!(status);
         }
@@ -16528,6 +16577,73 @@ mod tests {
             .expect("search fallback subjects");
         assert_eq!(subjects.len(), 1);
         assert_eq!(subjects[0].id, 584847);
+    }
+
+    #[cfg(feature = "standard")]
+    #[test]
+    fn episodes_and_airing_status_backfill_unlocks_finale_completion_and_stays_out_of_webdav() {
+        let now = at("2026-12-25T14:00:00+00:00");
+        let mut state = default_state(false);
+        state["following"] = json!([
+            {
+                "id": 665390,
+                "source": "bangumi",
+                "anilistId": 213805,
+                "displayTitle": "冰之城墙 第二季",
+                "title": {"native": "氷の城壁 第2期"},
+                "format": "TV",
+                "episodes": null,
+                "bangumiStatus": "doing",
+                "watchedEpisode": 12,
+                "nextAiringEpisode": null,
+                "followedAt": now - 30 * 86_400,
+                "syncUpdatedAt": 1000
+            }
+        ]);
+
+        // 1. AniList 30 天内已完结快照（即使超过 7 天精度期）写入 airingStatus，
+        // 但不直接用 AniList episodes 覆盖 Bangumi 条目（保护分篇集数隔离）。
+        let mut batch = anilist_cache::Batch::default();
+        batch.snapshots.insert(
+            213805,
+            anilist_cache::Snapshot {
+                fetched_at: now - 10 * 86_400,
+                media: json!({
+                    "id": 213805,
+                    "status": "FINISHED",
+                    "episodes": 26,
+                    "nextAiringEpisode": null
+                }),
+            },
+        );
+        apply_anilist_snapshots(&mut state, &batch, false, now);
+        assert_eq!(state["following"][0]["airingStatus"], "FINISHED");
+        assert!(state["following"][0]["episodes"].is_null());
+
+        // 2. Bangumi 季度目录回填本分篇真实总集数 13。
+        let catalog = vec![json!({
+            "id": 665390,
+            "bangumiSubjectId": 665390,
+            "anilistId": 213805,
+            "episodes": 13,
+            "status": "FINISHED",
+            "format": "TV",
+            "title": {"native": "氷の城壁 第2期"},
+            "startDate": {"year": 2026, "month": 10, "day": 1}
+        })];
+        assert!(catalog_mapping::apply_catalog(&mut state, &catalog));
+        assert_eq!(state["following"][0]["episodes"], 13);
+
+        // 3. 勾选最后一话（第 13 集）现在可正常触发自动转「看过」与 finale-completed。
+        let task = json!({"id": "665390-13", "subjectId": 665390, "animeId": 665390, "episode": 13});
+        let finale = mark_entry_done_on_finale(&mut state, &task);
+        assert_eq!(finale, Some((665390, "冰之城墙 第二季".to_string())));
+        assert_eq!(state["following"][0]["bangumiStatus"], "done");
+
+        // 4. WebDAV 上传文档剥离本机 airingStatus，保留已回填的 episodes。
+        let doc = document_from_state(&mut state);
+        assert!(doc["following"][0].get("airingStatus").is_none());
+        assert_eq!(doc["following"][0]["episodes"], 13);
     }
 
     // -- 验收第 2 轮修复回归测试 ------------------------------------------------

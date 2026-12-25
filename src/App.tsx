@@ -1300,8 +1300,26 @@ function FollowingView({
       </div>
       <div className="following-next">
         <small>{t('下次更新', 'Next episode')}</small>
-        <strong>{item.nextAiringEpisode ? t(`第 ${item.nextAiringEpisode.episode} 集`, `Episode ${item.nextAiringEpisode.episode}`) : t('暂无日程', 'No schedule')}</strong>
-        <span>{item.nextAiringEpisode ? `${formatAiring(item.nextAiringEpisode.airingAt, true, language, item.nextAiringEpisode.airingPrecision)} · ${relativeTime(item.nextAiringEpisode.airingAt, language, item.nextAiringEpisode.airingPrecision)}` : item.source === 'bangumi' ? t('等待 Bangumi 日程', 'Waiting for Bangumi') : t('等待 AniList 公布', 'Waiting for AniList')}</span>
+        <strong>
+          {item.nextAiringEpisode
+            ? t(`第 ${item.nextAiringEpisode.episode} 集`, `Episode ${item.nextAiringEpisode.episode}`)
+            : item.airingStatus === 'FINISHED'
+              ? t('已完结', 'Finished')
+              : item.airingStatus === 'CANCELLED'
+                ? t('已取消', 'Cancelled')
+                : t('暂无日程', 'No schedule')}
+        </strong>
+        <span>
+          {item.nextAiringEpisode
+            ? `${formatAiring(item.nextAiringEpisode.airingAt, true, language, item.nextAiringEpisode.airingPrecision)} · ${relativeTime(item.nextAiringEpisode.airingAt, language, item.nextAiringEpisode.airingPrecision)}`
+            : item.airingStatus === 'FINISHED'
+              ? t('本季已播完', 'All episodes aired')
+              : item.airingStatus === 'CANCELLED'
+                ? t('作品已取消', 'Series cancelled')
+                : item.source === 'bangumi'
+                  ? t('等待 Bangumi 日程', 'Waiting for Bangumi')
+                  : t('等待 AniList 公布', 'Waiting for AniList')}
+        </span>
       </div>
       <button className="icon-button danger" title={t('取消追番', 'Unfollow')} aria-label={t(`取消追番 ${item.displayTitle}`, `Unfollow ${item.displayTitle}`)} onClick={() => onUnfollow(item.id)}><Minus size={19} /></button>
     </article>

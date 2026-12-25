@@ -42,7 +42,7 @@ final class SyncMerge {
     static final long MAX_DOCUMENT_BYTES = 5L * 1024L * 1024L;
     static final String[] LOCAL_SCHEDULE_KEYS = {
         "nextAiringEpisode", "nextEpisode", "nextAiringAt", "nextEpisodeId",
-        "nextAiringPrecision", "scheduleUpdatedAt", "episodeSchedule"
+        "nextAiringPrecision", "scheduleUpdatedAt", "episodeSchedule", "airingStatus"
     };
 
     private SyncMerge() {}

@@ -63,6 +63,7 @@ export interface FollowedAnime {
   coverImage: string;
   format?: string | null;
   episodes?: number | null;
+  airingStatus?: string | null;
   nextAiringEpisode?: AiringEpisode | null;
   siteUrl?: string;
   followedAt: number;
