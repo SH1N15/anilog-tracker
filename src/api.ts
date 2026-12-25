@@ -281,7 +281,7 @@ const query = `
         bannerImage description(asHtml: false) format episodes duration status season seasonYear
         startDate { year month day }
         studios(isMain: true) { nodes { name } }
-        genres averageScore popularity
+        genres weightedScore popularity
         nextAiringEpisode { episode airingAt timeUntilAiring }
         airingSchedule(notYetAired: true, perPage: 50) { nodes { episode airingAt } }
         siteUrl
@@ -300,24 +300,28 @@ async function browserFetchSeasonFromNetwork(params: { season: Season; year: num
     if (!response.ok) throw new Error(`AniList 暂时不可用（${response.status}）`);
     const payload = await response.json();
     if (payload.errors?.length) throw new Error(payload.errors[0].message);
-    return payload.data.Page as { pageInfo: { lastPage: number }; media: Anime[] };
+    return payload.data.Page as {
+      pageInfo: { hasNextPage?: boolean; lastPage?: number };
+      media: Array<Anime & { weightedScore?: number | null }>;
+    };
   };
 
-  const first = await fetchPage(1);
-  const lastPage = Math.min(5, Math.max(1, Number(first.pageInfo.lastPage) || 1));
-  if (lastPage === 1) return first.media;
-  const pages: Anime[][] = new Array(lastPage);
-  pages[0] = first.media;
-  let nextPage = 2;
-  const worker = async () => {
-    while (nextPage <= lastPage) {
-      const page = nextPage;
-      nextPage += 1;
-      pages[page - 1] = (await fetchPage(page)).media;
+  const all: Anime[] = [];
+  for (let page = 1; page <= 8; page += 1) {
+    const data = await fetchPage(page);
+    const items = (data.media || []).map((item) => ({
+      ...item,
+      averageScore: item.weightedScore ?? item.averageScore ?? null,
+    }));
+    all.push(...items);
+    const hasNextPage = data.pageInfo?.hasNextPage;
+    if (hasNextPage === false || items.length === 0) break;
+    if (typeof hasNextPage !== 'boolean') {
+      const lastPage = Math.min(8, Math.max(1, Number(data.pageInfo?.lastPage) || 1));
+      if (page >= lastPage) break;
     }
-  };
-  await Promise.all(Array.from({ length: Math.min(2, lastPage - 1) }, worker));
-  return pages.flat();
+  }
+  return all;
 }
 
 type BrowserSeasonCacheEntry = { anime: Anime[]; fetchedAt: number };

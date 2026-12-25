@@ -1,6 +1,6 @@
 {
   "name": "anilog",
-  "version": "0.7.6",
+  "version": "0.7.7",
   "private": true,
   "description": "A local-first Windows and Android anime schedule, notification, and episode task tracker powered by AniList.",
   "author": "SH1N15",
@@ -63,16 +63,16 @@
     "dist:all": "npm run build:all && electron-builder --win nsis && electron-builder --win nsis --config electron-builder.original.yml"
   },
   "dependencies": {
-    "@capacitor/android": "8.4.2",
-    "@capacitor/core": "8.4.2",
+    "@capacitor/android": "8.7.2",
+    "@capacitor/core": "8.7.2",
     "@tauri-apps/api": "^2.11.1",
     "@tauri-apps/plugin-autostart": "^2.5.1",
     "@tauri-apps/plugin-notification": "^2.3.3",
     "@tauri-apps/plugin-opener": "^2.5.4",
-    "bangumi-data": "0.3.215"
+    "bangumi-data": "0.3.242"
   },
   "devDependencies": {
-    "@capacitor/cli": "8.4.2",
+    "@capacitor/cli": "8.7.2",
     "@tauri-apps/cli": "^2.11.4",
     "@types/node": "26.1.1",
     "@types/react": "19.2.17",

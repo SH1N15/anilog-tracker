@@ -84,5 +84,10 @@ jobs:
       - name: Test Bangumi matching
         run: npm run test:bangumi
 
+      - name: Test network proxy and Android startup contracts
+        run: |
+          npm run test:network-client
+          npm run test:android-startup
+
       - name: Audit production dependencies
         run: npm audit --omit=dev --audit-level=high

@@ -2144,11 +2144,11 @@ fn merge_document_into_state(
 }
 
 const SEASON_QUERY: &str = r#"query SeasonAnime($season: MediaSeason, $year: Int, $page: Int) {
-  Page(page: $page, perPage: 50) { pageInfo { lastPage }
+  Page(page: $page, perPage: 50) { pageInfo { hasNextPage lastPage }
     media(type: ANIME, season: $season, seasonYear: $year, status_not: CANCELLED, isAdult: false, sort: [POPULARITY_DESC]) {
-      id title { native romaji english } coverImage { extraLarge medium color } bannerImage description(asHtml: false)
+      id title { native romaji english } synonyms coverImage { extraLarge medium color } bannerImage description(asHtml: false)
       format episodes duration status season seasonYear startDate { year month day } studios(isMain: true) { nodes { name } }
-      genres averageScore popularity nextAiringEpisode { episode airingAt timeUntilAiring }
+      genres weightedScore popularity nextAiringEpisode { episode airingAt timeUntilAiring }
       airingSchedule(notYetAired: true, perPage: 50) { nodes { episode airingAt } } siteUrl
       airedEpisodes: airingSchedule(notYetAired: false, perPage: 50) { nodes { episode airingAt } }
     }
@@ -2207,19 +2207,10 @@ async fn fetch_season_network_from(
     season: &str,
     year: i64,
 ) -> anyhow::Result<Vec<Value>> {
-    let first = anilist_cache::request(
-        client,
-        endpoint,
-        SEASON_QUERY,
-        json!({"season": season, "year": year, "page": 1}),
-        Some(&cache_root.join("anilist-cache")),
-    )
-    .await?;
-    let page = &first["Page"];
-    let last_page = value_i64(page["pageInfo"].get("lastPage")).clamp(1, 5);
-    let mut all = page["media"].as_array().cloned().unwrap_or_default();
-    for page_number in 2..=last_page {
-        let next = anilist_cache::request(
+    const MAX_SEASON_PAGES: i64 = 8;
+    let mut all = Vec::new();
+    for page_number in 1..=MAX_SEASON_PAGES {
+        let response = anilist_cache::request(
             client,
             endpoint,
             SEASON_QUERY,
@@ -2227,12 +2218,23 @@ async fn fetch_season_network_from(
             Some(&cache_root.join("anilist-cache")),
         )
         .await?;
-        all.extend(
-            next["Page"]["media"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default(),
-        );
+        let page = &response["Page"];
+        let mut items = page["media"].as_array().cloned().unwrap_or_default();
+        for item in &mut items {
+            anilist_cache::normalize_media_score(item);
+        }
+        let empty = items.is_empty();
+        all.extend(items);
+        let has_next = match page["pageInfo"].get("hasNextPage").and_then(Value::as_bool) {
+            Some(flag) => flag,
+            None => {
+                let last_page = value_i64(page["pageInfo"].get("lastPage")).clamp(1, MAX_SEASON_PAGES);
+                page_number < last_page
+            }
+        };
+        if !has_next || empty {
+            break;
+        }
     }
     Ok(all)
 }
@@ -2587,7 +2589,12 @@ async fn anilist_enrich_season_anime(
         fill(item, "episodes", &media["episodes"]);
         fill(item, "duration", &media["duration"]);
         fill(item, "genres", &media["genres"]);
-        fill(item, "averageScore", &media["averageScore"]);
+        let score = if !media["weightedScore"].is_null() {
+            &media["weightedScore"]
+        } else {
+            &media["averageScore"]
+        };
+        fill(item, "averageScore", score);
         fill(item, "status", &media["status"]);
         fill(item, "bannerImage", &media["bannerImage"]);
         if media["studios"]["nodes"]
@@ -3168,6 +3175,7 @@ fn map_subjects_to_anime(
                     "english": Value::Null,
                     "romaji": romaji
                 },
+                "aliases": catalog_mapping::subject_aliases(subject),
                 "coverImage": {
                     "extraLarge": extra_large,
                     "medium": medium,

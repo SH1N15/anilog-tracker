@@ -23,6 +23,7 @@ final class AniListScheduler {
     private static final long BANGUMI_EPISODES_CACHE_TTL_SECONDS = 24L * 60L * 60L;
     private static final long ANILIST_PRECISE_CACHE_MAX_AGE_SECONDS = 7L * 24L * 60L * 60L;
     private static final int ANILIST_SAFE_REQUESTS_PER_MINUTE = 30;
+    private static volatile int anilistEffectiveRequestsPerMinute = ANILIST_SAFE_REQUESTS_PER_MINUTE;
     private static final ArrayDeque<Long> ANILIST_REQUEST_WINDOW = new ArrayDeque<>();
 
     private AniListScheduler() {}
@@ -215,6 +216,8 @@ final class AniListScheduler {
         connection.setRequestProperty("User-Agent", userAgent());
         int status = 0;
         String retryAfter = null;
+        String rateLimitRemaining = null;
+        String rateLimitReset = null;
         boolean success = false;
         try {
             byte[] body = payload.toString().getBytes(StandardCharsets.UTF_8);
@@ -222,6 +225,17 @@ final class AniListScheduler {
             try (OutputStream output = connection.getOutputStream()) { output.write(body); }
             status = connection.getResponseCode();
             retryAfter = connection.getHeaderField("Retry-After");
+            rateLimitRemaining = connection.getHeaderField("X-RateLimit-Remaining");
+            rateLimitReset = connection.getHeaderField("X-RateLimit-Reset");
+            String rateLimitHeader = connection.getHeaderField("X-RateLimit-Limit");
+            if (rateLimitHeader != null) {
+                try {
+                    int parsed = Integer.parseInt(rateLimitHeader.trim());
+                    if (parsed > 0) {
+                        anilistEffectiveRequestsPerMinute = Math.max(1, Math.min(ANILIST_SAFE_REQUESTS_PER_MINUTE, parsed));
+                    }
+                } catch (NumberFormatException ignored) {}
+            }
             if (status < 200 || status >= 300) throw new IOException("AniList HTTP " + status);
             JSONObject root = new JSONObject(readAll(connection.getInputStream()));
             JSONArray errors = root.optJSONArray("errors");
@@ -233,7 +247,7 @@ final class AniListScheduler {
             success = true;
             return media;
         } finally {
-            MobileStore.recordAnilistRequest(context, success, status, retryAfter);
+            MobileStore.recordAnilistRequest(context, success, status, retryAfter, rateLimitRemaining, rateLimitReset);
             connection.disconnect();
         }
     }
@@ -250,7 +264,7 @@ final class AniListScheduler {
                 while (!ANILIST_REQUEST_WINDOW.isEmpty() && now - ANILIST_REQUEST_WINDOW.peekFirst() >= 60_000L) {
                     ANILIST_REQUEST_WINDOW.removeFirst();
                 }
-                if (ANILIST_REQUEST_WINDOW.size() < ANILIST_SAFE_REQUESTS_PER_MINUTE) {
+                if (ANILIST_REQUEST_WINDOW.size() < anilistEffectiveRequestsPerMinute) {
                     ANILIST_REQUEST_WINDOW.addLast(now);
                     return;
                 }

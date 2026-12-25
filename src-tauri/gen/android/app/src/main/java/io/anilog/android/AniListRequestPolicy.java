@@ -48,6 +48,10 @@ final class AniListRequestPolicy {
     }
 
     static long retryDelay(int status, String retryAfter, int failures, long now) {
+        return retryDelay(status, retryAfter, null, failures, now);
+    }
+
+    static long retryDelay(int status, String retryAfter, String rateLimitReset, int failures, long now) {
         long retry = 0;
         if (retryAfter != null) {
             try { retry = Long.parseLong(retryAfter.trim()); }
@@ -56,9 +60,30 @@ final class AniListRequestPolicy {
                 catch (RuntimeException ignored) {}
             }
         }
+        long resetDelay = status == 429 ? resetDelaySeconds(rateLimitReset, now) : 0;
         long base = status == 403 ? 900L : 60L;
         long backoff = Math.min(3600L, base * (1L << Math.min(6, Math.max(0, failures - 1))));
-        return Math.max(backoff, Math.max(0, Math.min(7L * DAY, retry)));
+        return Math.max(backoff, Math.max(resetDelay, Math.max(0, Math.min(7L * DAY, retry))));
+    }
+
+    static long rateLimitPause(String remainingHeader, String resetHeader, long now) {
+        if (remainingHeader == null) return 0;
+        long remaining;
+        try { remaining = Long.parseLong(remainingHeader.trim()); }
+        catch (NumberFormatException error) { return 0; }
+        if (remaining > 0) return 0;
+        long delay = resetDelaySeconds(resetHeader, now);
+        return delay > 0 ? Math.max(1L, Math.min(120L, delay)) : 60L;
+    }
+
+    private static long resetDelaySeconds(String resetHeader, long now) {
+        if (resetHeader == null) return 0;
+        try {
+            long resetAt = Long.parseLong(resetHeader.trim());
+            return Math.max(0L, Math.min(7L * DAY, resetAt - now));
+        } catch (NumberFormatException error) {
+            return 0;
+        }
     }
 
     static JSONObject nextEpisode(JSONObject media, long now) {

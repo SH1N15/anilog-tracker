@@ -1,6 +1,6 @@
 # AniList Request Policy
 
-This policy applies to the Tauri v0.7.6 release. Electron and Capacitor
+This policy applies to the Tauri v0.7.7 release (since v0.7.6). Electron and Capacitor
 fallback implementations keep their existing caches.
 
 The v0.7.6 runtime catalog identity supplement and date-only display
@@ -51,10 +51,17 @@ Cached catalogs appear immediately; expired entries refresh in the background.
   Manual refresh cannot bypass its one-minute floor.
 - A successful response stores every requested ID, including a negative cache
   for missing media. Failures do not replace the last successful snapshot.
-- Requests remain under 30 per rolling minute. HTTP 403 starts a 15-minute
+- Requests remain under 30 per rolling minute (adapting downward if the server
+  advertises a lower `X-RateLimit-Limit`). When `X-RateLimit-Remaining` reaches
+  `0` on a successful response, the client pauses until `X-RateLimit-Reset`
+  (or 60 seconds) without escalating error backoff. HTTP 403 starts a 15-minute
   cooldown; other errors start at one minute, with exponential backoff capped
-  at one hour. A longer valid `Retry-After` takes precedence. Cooldown state is
-  persisted, so restarting does not immediately retry the upstream.
+  at one hour. A longer valid `Retry-After` (or `X-RateLimit-Reset` on HTTP 429)
+  takes precedence. Cooldown state is persisted, so restarting does not
+  immediately retry the upstream.
+- GraphQL media and seasonal queries request `weightedScore` (replacing the
+  deprecated `averageScore` field) and stop seasonal pagination as soon as
+  `pageInfo.hasNextPage` is `false` or a page returns empty results.
 - The User-Agent comes from the build version. Error messages do not include
   raw response bodies.
 - A failed supplement is surfaced as a warning, including in full Bangumi

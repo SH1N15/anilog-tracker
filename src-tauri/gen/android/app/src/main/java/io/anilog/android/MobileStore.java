@@ -537,10 +537,27 @@ final class MobileStore {
     }
 
     static void recordAnilistRequest(Context context, boolean success, int status, String retryAfter) {
+        recordAnilistRequest(context, success, status, retryAfter, null, null);
+    }
+
+    static void recordAnilistRequest(
+        Context context,
+        boolean success,
+        int status,
+        String retryAfter,
+        String rateLimitRemaining,
+        String rateLimitReset
+    ) {
         synchronized (LOCK) {
             int failures = success ? 0 : Math.min(16, prefs(context).getInt("anilist_failures", 0) + 1);
             long now = System.currentTimeMillis() / 1000L;
-            long retryAt = success ? 0 : now + AniListRequestPolicy.retryDelay(status, retryAfter, failures, now);
+            long retryAt;
+            if (success) {
+                long pause = AniListRequestPolicy.rateLimitPause(rateLimitRemaining, rateLimitReset, now);
+                retryAt = pause > 0 ? now + pause : 0;
+            } else {
+                retryAt = now + AniListRequestPolicy.retryDelay(status, retryAfter, rateLimitReset, failures, now);
+            }
             prefs(context).edit().putInt("anilist_failures", failures).putLong("anilist_retry_at", retryAt).apply();
         }
     }

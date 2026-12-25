@@ -1,7 +1,7 @@
 //! Runtime identity evidence. Catalog dates are display metadata, never episode events.
 use super::*;
 
-pub(super) const SEASON_REVISION: i64 = 2;
+pub(super) const SEASON_REVISION: i64 = 3;
 static MAPPING_GATE: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
@@ -11,6 +11,13 @@ fn titles(item: &Value) -> HashSet<String> {
         .filter_map(|key| item["title"][key].as_str())
         .chain(
             item["aliases"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str),
+        )
+        .chain(
+            item["synonyms"]
                 .as_array()
                 .into_iter()
                 .flatten()
@@ -59,6 +66,33 @@ pub(super) fn same_work(left: &Value, right: &Value) -> bool {
     dates_match && !titles(left).is_disjoint(&titles(right))
 }
 
+pub(super) fn subject_aliases(subject: &bangumi::BangumiSubject) -> Vec<Value> {
+    let mut aliases = Vec::new();
+    for field in &subject.infobox {
+        if field.key != "别名" {
+            continue;
+        }
+        match &field.value {
+            Value::String(text) if !text.trim().is_empty() => {
+                aliases.push(json!(text.trim()));
+            }
+            Value::Array(items) => {
+                for alias in items {
+                    if let Some(value) = alias["v"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                    {
+                        aliases.push(json!(value));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    aliases
+}
+
 pub(super) fn subject_anime(subject: &bangumi::BangumiSubject) -> Value {
     let mut anime = map_subjects_to_anime(
         std::slice::from_ref(subject),
@@ -70,14 +104,7 @@ pub(super) fn subject_anime(subject: &bangumi::BangumiSubject) -> Value {
     )
     .remove(0);
     anime["title"]["native"] = json!(subject.name);
-    let aliases: Vec<Value> = subject
-        .infobox
-        .iter()
-        .filter(|field| field.key == "别名")
-        .flat_map(|field| field.value.as_array().into_iter().flatten())
-        .filter_map(|alias| alias["v"].as_str().map(|value| json!(value)))
-        .collect();
-    anime["aliases"] = json!(aliases);
+    anime["aliases"] = json!(subject_aliases(subject));
     anime
 }
 
@@ -690,5 +717,153 @@ mod tests {
             );
             let _ = fs::remove_dir_all(root);
         }
+    }
+
+    #[test]
+    fn seasonal_mapping_matches_bangumi_infobox_aliases_and_stops_on_has_next_page_false() {
+        let server = MockBangumiServer::spawn(Arc::new(|method, target, _, body| {
+            if method == "GET" && target.starts_with("/v0/subjects?") {
+                if target.contains("month=10") {
+                    return (
+                        200,
+                        vec![],
+                        json!({
+                            "total": 3,
+                            "data": [
+                                {
+                                    "id": 584847,
+                                    "name": "千歳くんはラムネ瓶のなか 第2クール",
+                                    "name_cn": "弹珠汽水瓶里的千岁同学 第2部分",
+                                    "platform": "TV",
+                                    "date": "2026-10-13",
+                                    "infobox": [{"key": "别名", "value": [{"v": "Chitose-kun wa Ramune Bin no Naka Part 2"}]}]
+                                },
+                                {
+                                    "id": 624085,
+                                    "name": "凶乱令嬢ニア・リストン 病弱令嬢に転生した神殺しの武人の華麗なる無双録",
+                                    "name_cn": "乱世千金倪亚·利斯顿",
+                                    "platform": "TV",
+                                    "date": "2026-10-06",
+                                    "infobox": [{"key": "别名", "value": [{"v": "Nia Liston: The Merciless Maiden"}]}]
+                                },
+                                {
+                                    "id": 625799,
+                                    "name": "追放されたチート付与魔術師は気ままなセカンドライフを謳歌する。",
+                                    "name_cn": "被放逐的作弊赋予魔术师",
+                                    "platform": "TV",
+                                    "date": "2026-10-06",
+                                    "infobox": [{"key": "别名", "value": [{"v": "チー付与"}]}]
+                                }
+                            ]
+                        })
+                        .to_string(),
+                    );
+                }
+                return (200, vec![], json!({"total": 0, "data": []}).to_string());
+            }
+            let request: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+            let query = request["query"].as_str().unwrap_or("");
+            assert!(query.contains("weightedScore"));
+            assert!(!query.contains("averageScore"));
+            assert_eq!(request["variables"]["page"], 1);
+            let future = now_seconds() + 86_400;
+            (
+                200,
+                vec![],
+                json!({
+                    "data": {
+                        "Page": {
+                            "pageInfo": {"hasNextPage": false, "lastPage": 100},
+                            "media": [
+                                {
+                                    "id": 198727,
+                                    "format": "TV",
+                                    "status": "FINISHED",
+                                    "weightedScore": 77,
+                                    "startDate": {"year": 2026, "month": 10, "day": 13},
+                                    "title": {"native": "千歳くんはラムネ瓶のなか 2クール", "romaji": "Chitose-kun wa Ramune Bin no Naka Part 2", "english": "Chitose Is in the Ramune Bottle 2nd Cour"},
+                                    "synonyms": ["Chitose Is in the Ramune Bottle Part 2"],
+                                    "nextAiringEpisode": null,
+                                    "airingSchedule": {"nodes": []},
+                                    "airedEpisodes": {"nodes": []}
+                                },
+                                {
+                                    "id": 206949,
+                                    "format": "TV",
+                                    "status": "RELEASING",
+                                    "weightedScore": 72,
+                                    "startDate": {"year": 2026, "month": 10, "day": 6},
+                                    "title": {"native": "凶乱令嬢ニア・リストン", "romaji": "Kyouran Reijou Nia Liston", "english": "Nia Liston: The Merciless Maiden"},
+                                    "synonyms": [],
+                                    "nextAiringEpisode": {"episode": 13, "airingAt": future},
+                                    "airingSchedule": {"nodes": [{"episode": 13, "airingAt": future}]},
+                                    "airedEpisodes": {"nodes": []}
+                                },
+                                {
+                                    "id": 207329,
+                                    "format": "TV",
+                                    "status": "FINISHED",
+                                    "weightedScore": 70,
+                                    "startDate": {"year": 2026, "month": 10, "day": 7},
+                                    "title": {"native": "追放されたチート付与魔術師は気ままなセカンドライフを謳歌する。 ～長い副題～", "romaji": "Long Romaji", "english": "Different English"},
+                                    "synonyms": ["チー付与"],
+                                    "nextAiringEpisode": null,
+                                    "airingSchedule": {"nodes": []},
+                                    "airedEpisodes": {"nodes": []}
+                                }
+                            ]
+                        }
+                    }
+                })
+                .to_string(),
+            )
+        }));
+        let root = std::env::temp_dir().join(format!("anilog-alias-match-{}", server.port()));
+        let dir = root.join("bangumi-cache");
+        fs::create_dir_all(&dir).unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = server.url();
+        let source = AniListSeasonSource {
+            client: client.clone(),
+            endpoint: &url,
+            cache_dir: root.join("anilist-cache"),
+        };
+        runtime().block_on(async {
+            let result = fetch_season_bangumi_chain_with_policy(
+                &client,
+                base(&server),
+                &dir,
+                &json!({}),
+                &json!({}),
+                "FALL",
+                2026,
+                Some(&source),
+                false,
+            )
+            .await;
+            let SeasonFetch::Bangumi { anime, stale, .. } = result else {
+                panic!("expected Bangumi catalog")
+            };
+            assert!(!stale);
+            assert_eq!(anime.len(), 3);
+            let by_id = |id: i64| anime.iter().find(|item| item["id"] == id).unwrap();
+            assert_eq!(by_id(584847)["anilistId"], 198727);
+            assert_eq!(by_id(584847)["status"], "FINISHED");
+            assert_eq!(by_id(584847)["averageScore"], 77);
+            assert_eq!(by_id(624085)["anilistId"], 206949);
+            assert_eq!(by_id(624085)["nextAiringEpisode"]["episode"], 13);
+            assert_eq!(by_id(625799)["anilistId"], 207329);
+            assert_eq!(by_id(625799)["status"], "FINISHED");
+        });
+        assert_eq!(
+            server
+                .requests()
+                .iter()
+                .filter(|r| r.method == "POST")
+                .count(),
+            1,
+            "hasNextPage=false must stop pagination despite estimated lastPage=100"
+        );
+        let _ = fs::remove_dir_all(root);
     }
 }

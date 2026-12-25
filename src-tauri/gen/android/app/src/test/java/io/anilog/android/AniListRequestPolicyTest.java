@@ -64,9 +64,13 @@ public class AniListRequestPolicyTest {
     @Test
     public void backoffHonorsServerDelay() {
         assertEquals(120, AniListRequestPolicy.retryDelay(429, "120", 1, 0));
+        assertEquals(150, AniListRequestPolicy.retryDelay(429, null, "250", 1, 100));
         assertEquals(900, AniListRequestPolicy.retryDelay(403, null, 1, 0));
         assertEquals(120, AniListRequestPolicy.retryDelay(503, null, 2, 0));
         assertEquals(3600, AniListRequestPolicy.retryDelay(503, null, 100, 0));
+        assertEquals(0, AniListRequestPolicy.rateLimitPause("5", "145", 100));
+        assertEquals(45, AniListRequestPolicy.rateLimitPause("0", "145", 100));
+        assertEquals(60, AniListRequestPolicy.rateLimitPause("0", null, 100));
     }
 
     @Test

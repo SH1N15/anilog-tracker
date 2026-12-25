@@ -400,7 +400,7 @@ const SEASON_QUERY = `
         startDate { year month day }
         studios(isMain: true) { nodes { name } }
         genres
-        averageScore
+        weightedScore
         popularity
         nextAiringEpisode { episode airingAt timeUntilAiring }
         airingSchedule(notYetAired: true, perPage: 50) {
@@ -413,23 +413,22 @@ const SEASON_QUERY = `
 `;
 
 async function fetchSeasonFromNetwork({ season, year }) {
-  const first = await aniListRequest(SEASON_QUERY, { season, year, page: 1 });
-  const lastPage = Math.min(5, Math.max(1, Number(first.Page.pageInfo.lastPage) || 1));
-  if (lastPage === 1) return first.Page.media;
-
-  const pages = new Array(lastPage);
-  pages[0] = first.Page.media;
-  let nextPage = 2;
-  const worker = async () => {
-    while (nextPage <= lastPage) {
-      const page = nextPage;
-      nextPage += 1;
-      const data = await aniListRequest(SEASON_QUERY, { season, year, page });
-      pages[page - 1] = data.Page.media;
+  const all = [];
+  for (let page = 1; page <= 8; page += 1) {
+    const data = await aniListRequest(SEASON_QUERY, { season, year, page });
+    const items = (data.Page.media || []).map((item) => ({
+      ...item,
+      averageScore: item.weightedScore ?? item.averageScore ?? null,
+    }));
+    all.push(...items);
+    const hasNextPage = data.Page.pageInfo?.hasNextPage;
+    if (hasNextPage === false || items.length === 0) break;
+    if (typeof hasNextPage !== 'boolean') {
+      const lastPage = Math.min(8, Math.max(1, Number(data.Page.pageInfo?.lastPage) || 1));
+      if (page >= lastPage) break;
     }
-  };
-  await Promise.all(Array.from({ length: Math.min(2, lastPage - 1) }, worker));
-  return pages.flat();
+  }
+  return all;
 }
 
 function broadcastSeasonUpdate(update) {

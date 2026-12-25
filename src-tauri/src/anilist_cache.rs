@@ -11,9 +11,9 @@ pub(super) const DAY: i64 = 86_400;
 pub(super) const MANUAL_COOLDOWN: i64 = 60;
 pub(super) const PRECISE_MAX_AGE: i64 = 7 * DAY;
 pub(super) const MEDIA_QUERY: &str = r#"query AniListAuthority($ids: [Int], $page: Int) {
-  Page(page: $page, perPage: 50) { pageInfo { lastPage }
+  Page(page: $page, perPage: 50) { pageInfo { hasNextPage lastPage }
     media(id_in: $ids, type: ANIME) {
-      id status episodes duration genres averageScore bannerImage
+      id status episodes duration genres weightedScore bannerImage
       coverImage { medium } studios(isMain: true) { nodes { name } }
       nextAiringEpisode { episode airingAt }
       airingSchedule(notYetAired: false, perPage: 50) { nodes { episode airingAt } }
@@ -22,16 +22,39 @@ pub(super) const MEDIA_QUERY: &str = r#"query AniListAuthority($ids: [Int], $pag
   }
 }"#;
 
+pub(super) fn normalize_media_score(item: &mut Value) {
+    if item
+        .get("averageScore")
+        .is_none_or(Value::is_null)
+        && item
+            .get("weightedScore")
+            .is_some_and(|score| !score.is_null())
+    {
+        item["averageScore"] = item["weightedScore"].clone();
+    }
+}
+
 static MEDIA_GATE: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 static FILE_GATE: Mutex<()> = Mutex::new(());
 static NETWORK: LazyLock<tokio::sync::Mutex<HashMap<String, NetworkState>>> =
     LazyLock::new(|| tokio::sync::Mutex::new(HashMap::new()));
 
-#[derive(Default)]
 struct NetworkState {
     recent: VecDeque<Instant>,
     retry_at: i64,
     failures: u32,
+    limit: usize,
+}
+
+impl Default for NetworkState {
+    fn default() -> Self {
+        Self {
+            recent: VecDeque::new(),
+            retry_at: 0,
+            failures: 0,
+            limit: 30,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -235,11 +258,19 @@ pub(super) async fn fetch_media(
             .context("Invalid AniList media response")?;
         for item in media {
             if let Some(id) = item["id"].as_i64().filter(|id| ids.contains(id)) {
-                records.insert(id, item.clone());
+                let mut normalized = item.clone();
+                normalize_media_score(&mut normalized);
+                records.insert(id, normalized);
             }
         }
-        let last_page = data["Page"]["pageInfo"]["lastPage"].as_i64().unwrap_or(1);
-        if page >= last_page {
+        let has_next = match data["Page"]["pageInfo"]
+            .get("hasNextPage")
+            .and_then(Value::as_bool)
+        {
+            Some(flag) => flag,
+            None => page < data["Page"]["pageInfo"]["lastPage"].as_i64().unwrap_or(1),
+        };
+        if !has_next || media.is_empty() {
             return Ok(records);
         }
     }
@@ -259,11 +290,44 @@ fn retry_seconds(value: Option<&str>, now: i64) -> i64 {
         .clamp(0, 7 * DAY)
 }
 
-fn backoff_seconds(status: u16, retry_after: Option<&str>, failures: u32, now: i64) -> i64 {
+fn reset_delay_seconds(value: Option<&str>, now: i64) -> i64 {
+    value
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .map(|reset_at| (reset_at - now).clamp(0, 7 * DAY))
+        .unwrap_or(0)
+}
+
+fn rate_limit_pause_seconds(remaining: Option<&str>, reset: Option<&str>, now: i64) -> i64 {
+    let depleted = remaining
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .is_some_and(|left| left <= 0);
+    if !depleted {
+        return 0;
+    }
+    let delay = reset_delay_seconds(reset, now);
+    if delay > 0 {
+        delay.clamp(1, 120)
+    } else {
+        60
+    }
+}
+
+fn backoff_seconds(
+    status: u16,
+    retry_after: Option<&str>,
+    reset: Option<&str>,
+    failures: u32,
+    now: i64,
+) -> i64 {
     let base = if status == 403 { 15 * 60 } else { 60 };
     (base * (1_i64 << failures.saturating_sub(1).min(6)))
         .min(3600)
         .max(retry_seconds(retry_after, now))
+        .max(if status == 429 {
+            reset_delay_seconds(reset, now)
+        } else {
+            0
+        })
 }
 
 pub(super) async fn request(
@@ -305,7 +369,7 @@ pub(super) async fn request(
             {
                 state.recent.pop_front();
             }
-            if state.recent.len() < 30 {
+            if state.recent.len() < state.limit.clamp(1, 30) {
                 state.recent.push_back(instant);
                 None
             } else {
@@ -338,9 +402,16 @@ pub(super) async fn request(
         .json(&json!({"query": query, "variables": variables}))
         .send()
         .await;
-    let (status, retry_after) = response
+    let (status, retry_after, rate_limit, rate_remaining, rate_reset) = response
         .as_ref()
         .map(|response| {
+            let header = |name: &str| {
+                response
+                    .headers()
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string)
+            };
             (
                 response.status().as_u16(),
                 response
@@ -348,9 +419,12 @@ pub(super) async fn request(
                     .get(reqwest::header::RETRY_AFTER)
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_string),
+                header("x-ratelimit-limit"),
+                header("x-ratelimit-remaining"),
+                header("x-ratelimit-reset"),
             )
         })
-        .unwrap_or((0, None));
+        .unwrap_or((0, None, None, None, None));
     let result = match response {
         Ok(response) if response.status().is_success() => match response.json::<Value>().await {
             Ok(payload)
@@ -366,17 +440,31 @@ pub(super) async fn request(
     };
     let mut network = NETWORK.lock().await;
     let state = network.entry(key).or_default();
+    if let Some(limit) = rate_limit
+        .as_deref()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|limit| *limit > 0)
+    {
+        state.limit = limit.clamp(1, 30);
+    }
+    let now = super::now_seconds();
     if result.is_ok() {
         state.failures = 0;
-        state.retry_at = 0;
+        let pause = rate_limit_pause_seconds(
+            rate_remaining.as_deref(),
+            rate_reset.as_deref(),
+            now,
+        );
+        state.retry_at = if pause > 0 { now + pause } else { 0 };
     } else {
         state.failures = state.failures.saturating_add(1);
-        state.retry_at = super::now_seconds()
+        state.retry_at = now
             + backoff_seconds(
                 status,
                 retry_after.as_deref(),
+                rate_reset.as_deref(),
                 state.failures,
-                super::now_seconds(),
+                now,
             );
     }
     if let Some(path) = retry_path {
@@ -437,10 +525,18 @@ mod tests {
         assert!(!fresh(100, 160, 60));
         assert!(!fresh(200, 100, 60));
         assert!(!fresh(0, 100, 60));
-        assert_eq!(backoff_seconds(429, Some("120"), 1, 0), 120);
-        assert_eq!(backoff_seconds(503, None, 2, 0), 120);
-        assert_eq!(backoff_seconds(403, None, 1, 0), 900);
-        assert_eq!(backoff_seconds(503, None, 100, 0), 3600);
+        assert_eq!(backoff_seconds(429, Some("120"), None, 1, 0), 120);
+        assert_eq!(backoff_seconds(429, None, Some("150"), 1, 100), 60);
+        assert_eq!(backoff_seconds(429, None, Some("250"), 1, 100), 150);
+        assert_eq!(backoff_seconds(503, None, None, 2, 0), 120);
+        assert_eq!(backoff_seconds(403, None, None, 1, 0), 900);
+        assert_eq!(backoff_seconds(503, None, None, 100, 0), 3600);
+        assert_eq!(rate_limit_pause_seconds(Some("5"), Some("145"), 100), 0);
+        assert_eq!(rate_limit_pause_seconds(Some("0"), Some("145"), 100), 45);
+        assert_eq!(rate_limit_pause_seconds(Some("0"), None, 100), 60);
+        let mut weighted = json!({"id": 1, "weightedScore": 84});
+        normalize_media_score(&mut weighted);
+        assert_eq!(weighted["averageScore"], 84);
         let date = chrono::DateTime::from_timestamp(1_800_000_000, 0)
             .unwrap()
             .to_rfc2822();
@@ -672,5 +768,50 @@ mod tests {
         assert!(!second.warnings.is_empty());
         assert_eq!(server.requests().len(), 1);
         assert_eq!(read_snapshot(&directory, 1).unwrap().fetched_at, now - DAY);
+    }
+
+    #[cfg(feature = "standard")]
+    #[test]
+    fn depleted_rate_limit_header_pauses_before_hitting_429() {
+        let now = super::super::now_seconds();
+        let reset = (now + 45).to_string();
+        let server = crate::bangumi::test_support::MockBangumiServer::spawn(std::sync::Arc::new(
+            move |_, _, _, _| {
+                (
+                    200,
+                    vec![
+                        ("X-RateLimit-Limit".into(), "20".into()),
+                        ("X-RateLimit-Remaining".into(), "0".into()),
+                        ("X-RateLimit-Reset".into(), reset.clone()),
+                    ],
+                    json!({"data":{"Page":{"pageInfo":{"hasNextPage":false,"lastPage":1},
+                        "media":[{"id":1,"weightedScore":88}]}}})
+                    .to_string(),
+                )
+            },
+        ));
+        let directory = directory();
+        let client = test_http_client();
+        let rt = runtime();
+        let first = rt.block_on(media(
+            &client,
+            &server.url(),
+            &directory,
+            &BTreeMap::from([(1, DAY)]),
+            false,
+            now,
+        ));
+        assert!(first.warnings.is_empty());
+        assert_eq!(first.snapshots[&1].media["averageScore"], 88);
+        let second = rt.block_on(media(
+            &client,
+            &server.url(),
+            &directory,
+            &BTreeMap::from([(2, DAY)]),
+            false,
+            now,
+        ));
+        assert!(!second.warnings.is_empty());
+        assert_eq!(server.requests().len(), 1);
     }
 }
