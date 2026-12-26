@@ -191,6 +191,21 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px s
 .entry-select:disabled { opacity: .5; cursor: default; }
 .entry-select.status-select { width: 96px; }
 .entry-select.rating-select { width: 88px; padding-left: 8px; }
+.entry-select.progress-select { min-width: 102px; width: auto; }
+.catchup-button {
+  height: 27px;
+  padding: 0 10px;
+  border: 1px solid #b7cbbd;
+  border-radius: 999px;
+  color: var(--green);
+  background: #eff7f1;
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color .15s ease, border-color .15s ease;
+}
+.catchup-button:hover:not(:disabled) { background: #e1efe5; border-color: #91b59e; }
+.catchup-button:disabled { opacity: .5; cursor: default; }
 /* 完结评分横幅（finale-completed 事件） */
 .finale-banner { min-width: 0; display: flex; align-items: center; flex-wrap: wrap; gap: 10px 16px; margin-bottom: 18px; padding: 12px 16px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
 .finale-banner .finale-copy { min-width: 0; flex: 1; display: grid; gap: 2px; }

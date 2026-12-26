@@ -82,6 +82,7 @@ export interface FollowedAnime {
 export interface WatchTask {
   id: string;
   animeId: number;
+  subjectId?: number | null;
   animeTitle: string;
   coverImage?: string;
   episode: number;
@@ -226,6 +227,7 @@ export interface DesktopApi {
   bangumiUpdateSyncSettings?(params: BangumiSyncSettingsPatch): Promise<AppState>;
   bangumiSetRating?(params: { subjectId: number; rating: number | null }): Promise<{ ok: boolean; message: string }>;
   bangumiSetCollectionStatus?(params: { subjectId: number; status: BangumiCollectionStatus }): Promise<{ ok: boolean; message: string; state: AppState }>;
+  bangumiSetWatchedEpisode?(params: { subjectId: number; watchedEpisode: number }): Promise<{ ok: boolean; message: string; state: AppState }>;
   openExternal(url: string): Promise<void>;
   onStateChanged(callback: (state: AppState) => void): () => void;
   // stale=true 仅 standard 版 Bangumi 主链会带：网络失败后回落过期缓存兜底（无后台刷新调度）。

@@ -75,6 +75,8 @@ export const tauriApi: DesktopApi = {
   bangumiSetRating: (params: { subjectId: number; rating: number | null }) => invoke<{ ok: boolean; message: string }>('bangumi_set_rating', { subjectId: params.subjectId, rating: params.rating }),
   // 状态驱动追踪：直接写 Bangumi 收藏状态，返回完整 AppState 用于刷新。
   bangumiSetCollectionStatus: (params: { subjectId: number; status: BangumiCollectionStatus }) => invoke<{ ok: boolean; message: string; state: AppState }>('bangumi_set_collection_status', { subjectId: params.subjectId, status: params.status }),
+  // 中途追番/批量进度调整：补齐 1..=N 已看集数并同步写回 Bangumi。
+  bangumiSetWatchedEpisode: (params: { subjectId: number; watchedEpisode: number }) => invoke<{ ok: boolean; message: string; state: AppState }>('bangumi_set_watched_episode', { subjectId: params.subjectId, watchedEpisode: params.watchedEpisode }),
   openExternal: (url: string) => invoke<void>('open_external', { url }),
   onStateChanged: (callback) => subscribe<AppState>('state-changed', callback),
   onSeasonUpdated: (callback) => subscribe<{ season: Season; year: number; anime: Anime[]; fetchedAt: number }>('season-updated', callback),

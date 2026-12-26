@@ -476,6 +476,7 @@ function App() {
           {view === 'following' && (
             <FollowingView
               items={state.following}
+              tasks={state.tasks}
               language={language}
               onOpenTasks={() => setView('tasks')}
               onRename={async (id, displayTitle) => setState(await api.updateFollowTitle(id, displayTitle))}
@@ -536,6 +537,16 @@ function App() {
                   setLastSyncMessage(localizeMessage(result.message, language));
                 } catch (reason) {
                   setLastSyncMessage(reason instanceof Error ? localizeMessage(reason.message, language) : t('状态同步失败', 'Status sync failed'));
+                }
+              }}
+              onSetWatchedEpisode={async (subjectId, watchedEpisode) => {
+                if (!api.bangumiSetWatchedEpisode) return;
+                try {
+                  const result = await api.bangumiSetWatchedEpisode({ subjectId, watchedEpisode });
+                  setState(result.state || await api.getState());
+                  setLastSyncMessage(localizeMessage(result.message, language));
+                } catch (reason) {
+                  setLastSyncMessage(reason instanceof Error ? localizeMessage(reason.message, language) : t('进度更新失败', 'Progress update failed'));
                 }
               }}
             />
@@ -1080,6 +1091,7 @@ function TaskRow({ task, language, onToggle, onResolveReview }: {
 
 function FollowingView({
   items,
+  tasks,
   language,
   onUnfollow,
   onOpenTasks,
@@ -1088,8 +1100,10 @@ function FollowingView({
   onSkipMapping,
   onSetRating,
   onSetCollectionStatus,
+  onSetWatchedEpisode,
 }: {
   items: AppState['following'];
+  tasks: AppState['tasks'];
   language: UiLanguage;
   onUnfollow: (id: number) => void;
   onOpenTasks: () => void;
@@ -1098,6 +1112,7 @@ function FollowingView({
   onSkipMapping: (animeId: number) => Promise<void>;
   onSetRating: (subjectId: number, rating: number | null) => Promise<void>;
   onSetCollectionStatus: (subjectId: number, status: BangumiCollectionStatus) => Promise<void>;
+  onSetWatchedEpisode: (subjectId: number, watchedEpisode: number) => Promise<void>;
 }) {
   const t = (chinese: string, english: string) => tr(language, chinese, english);
   const [editingId, setEditingId] = useState<number | null>(null);
@@ -1106,11 +1121,28 @@ function FollowingView({
   const [mappingBusy, setMappingBusy] = useState(false);
   const [ratingBusyId, setRatingBusyId] = useState<number | null>(null);
   const [statusBusyId, setStatusBusyId] = useState<number | null>(null);
+  const [progressBusyId, setProgressBusyId] = useState<number | null>(null);
   const [resolutions, setResolutions] = useState<Record<number, BangumiMappingResolution>>({});
   const requestedMappings = useRef(new Set<number>());
   // 问题 4：状态分组折叠（在看默认展开，其余默认收起；跨会话记忆在 localStorage）。
   const [collapsedGroups, setCollapsedGroups] = useState<Record<FollowingGroupKey, boolean>>(loadCollapsedGroups);
   const pendingItems = items.filter((item) => item.mappingPending === true);
+
+  const completedEpisodesByKey = useMemo(() => {
+    const map = new Map<number, number[]>();
+    for (const task of tasks) {
+      if (task.status !== 'completed' || task.completionReview?.decision === 'review') continue;
+      if (typeof task.episode !== 'number' || task.episode <= 0) continue;
+      const keys = new Set<number>([task.animeId]);
+      if (typeof task.subjectId === 'number' && task.subjectId > 0) keys.add(task.subjectId);
+      keys.forEach((key) => {
+        const list = map.get(key);
+        if (list) list.push(task.episode);
+        else map.set(key, [task.episode]);
+      });
+    }
+    return map;
+  }, [tasks]);
 
   useEffect(() => {
     try {
@@ -1139,6 +1171,16 @@ function FollowingView({
       await onSetCollectionStatus(subjectId, status);
     } finally {
       setStatusBusyId((current) => (current === item.id ? null : current));
+    }
+  };
+
+  // 中途追番/批量进度调整：一次性标记 1..=N 已看并写回 Bangumi。
+  const handleSetProgress = async (item: FollowedAnime, subjectId: number, watchedEpisode: number) => {
+    setProgressBusyId(item.id);
+    try {
+      await onSetWatchedEpisode(subjectId, watchedEpisode);
+    } finally {
+      setProgressBusyId((current) => (current === item.id ? null : current));
     }
   };
 
@@ -1209,6 +1251,43 @@ function FollowingView({
       ? (typeof item.bangumiId === 'number' ? item.bangumiId : item.id)
       : null;
     const statusBadge = item.bangumiStatus ? BANGUMI_STATUS_LABELS[item.bangumiStatus] : undefined;
+    const currentWatched = item.watchedEpisode ?? 0;
+    const totalEpisodes = typeof item.episodes === 'number' && item.episodes > 0 ? item.episodes : 0;
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const nextEp = item.nextAiringEpisode;
+    const nextIsFuture = Boolean(
+      nextEp && nextEp.episode > 0 && nextEp.airingAt > 0 && (
+        nextEp.airingPrecision === 'date'
+          ? Math.floor(nextEp.airingAt / 86400) > Math.floor(nowSeconds / 86400)
+          : nextEp.airingAt > nowSeconds
+      ),
+    );
+    const firstUnairedEp = nextIsFuture && nextEp ? nextEp.episode : null;
+    const completedForItem = completedEpisodesByKey.get(item.id)
+      ?? (bangumiSubjectId != null ? completedEpisodesByKey.get(bangumiSubjectId) : undefined)
+      ?? [];
+    const maxCompletedEp = completedForItem.reduce(
+      (max, ep) => (totalEpisodes > 0 && ep > totalEpisodes ? max : Math.max(max, ep)),
+      0,
+    );
+    const maxOptionEp = totalEpisodes > 0
+      ? Math.min(totalEpisodes, Math.max(currentWatched + 50, 200))
+      : Math.max(currentWatched + 12, firstUnairedEp ?? 12, maxCompletedEp, 12);
+    const progressOptions = Array.from({ length: maxOptionEp + 1 }, (_, ep) => ep);
+    let catchUpTarget: number | null = null;
+    let catchUpLabel = '';
+    if (IS_TAURI_APP && bangumiSubjectId != null && followingGroupOf(item) === 'doing') {
+      if (maxCompletedEp > currentWatched && (firstUnairedEp == null || maxCompletedEp < firstUnairedEp)) {
+        catchUpTarget = maxCompletedEp;
+        catchUpLabel = t(`补齐 1–${maxCompletedEp} 集`, `Catch up 1–${maxCompletedEp}`);
+      } else if (currentWatched === 0 && firstUnairedEp != null && firstUnairedEp > 1) {
+        const airedCount = totalEpisodes > 0 ? Math.min(firstUnairedEp - 1, totalEpisodes) : firstUnairedEp - 1;
+        if (airedCount > 0) {
+          catchUpTarget = airedCount;
+          catchUpLabel = t(`补齐前 ${airedCount} 集`, `Mark 1–${airedCount}`);
+        }
+      }
+    }
     return (
     <article className="following-row" key={item.id}>
       <img src={item.coverImage} alt="" />
@@ -1292,10 +1371,44 @@ function FollowingView({
                 {BANGUMI_RATING_OPTIONS.map((value) => <option key={value} value={value}>{value}</option>)}
               </select>
             </label>
-            {item.watchedEpisode != null && (
+            {IS_TAURI_APP && api.bangumiSetWatchedEpisode ? (
+              <label>
+                <select
+                  className="entry-select progress-select"
+                  value={String(currentWatched)}
+                  disabled={progressBusyId === item.id}
+                  aria-label={t(`调整 ${item.displayTitle} 的观看进度`, `Set watch progress for ${item.displayTitle}`)}
+                  onChange={(event) => void handleSetProgress(item, bangumiSubjectId, Number(event.target.value))}
+                >
+                  {progressOptions.map((ep) => {
+                    const unaired = firstUnairedEp != null && ep >= firstUnairedEp;
+                    const baseLabel = t(
+                      `进度 ${ep}${totalEpisodes ? ` / ${totalEpisodes}` : ''}`,
+                      `Progress ${ep}${totalEpisodes ? ` / ${totalEpisodes}` : ''}`,
+                    );
+                    return (
+                      <option key={ep} value={ep} disabled={unaired && ep !== currentWatched}>
+                        {unaired ? `${baseLabel} ${t('(未播出)', '(Unaired)')}` : baseLabel}
+                      </option>
+                    );
+                  })}
+                </select>
+              </label>
+            ) : item.watchedEpisode != null && (
               <span className="following-progress">
                 {t(`进度 ${item.watchedEpisode}${item.episodes ? ` / ${item.episodes}` : ''}`, `Progress ${item.watchedEpisode}${item.episodes ? ` / ${item.episodes}` : ''}`)}
               </span>
+            )}
+            {catchUpTarget != null && (
+              <button
+                type="button"
+                className="catchup-button"
+                disabled={progressBusyId === item.id}
+                title={t(`一次性将第 1 至第 ${catchUpTarget} 集标记为已看并同步到 Bangumi`, `Mark episodes 1 to ${catchUpTarget} watched and sync to Bangumi`)}
+                onClick={() => void handleSetProgress(item, bangumiSubjectId, catchUpTarget!)}
+              >
+                {catchUpLabel}
+              </button>
             )}
           </div>
         )}

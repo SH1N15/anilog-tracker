@@ -4772,7 +4772,7 @@ fn bangumi_offline_schedules(state: &Value, map: &Value, now: i64) -> Vec<Value>
 
 /// Standard 播出真值：Bangumi episode 列表优先于 bangumi-data 的周期锚点。
 /// `airdate` 只有日期时，只使用 Bangumi 给出的日期，不伪造分钟。
-#[cfg(all(feature = "standard", not(target_os = "android")))]
+#[cfg(feature = "standard")]
 fn bangumi_episode_timestamp(airdate: &str) -> Option<(i64, bool)> {
     let value = airdate.trim();
     if value.is_empty() {
@@ -4825,7 +4825,7 @@ fn bangumi_episode_before_follow(airdate: &str, followed_at: i64) -> bool {
     air_date < follow_date
 }
 
-#[cfg(all(feature = "standard", not(target_os = "android")))]
+#[cfg(feature = "standard")]
 fn bangumi_episode_records_from_cache(
     cache_dir: &Path,
     subject_id: i64,
@@ -7394,7 +7394,7 @@ mod bangumi_sync {
 
     /// Only explicit user changes are upload intents. A legacy completed
     /// snapshot without provenance must not become a new account write.
-    fn push_candidate_task(task: &Value) -> bool {
+    pub(super) fn push_candidate_task(task: &Value) -> bool {
         (value_string(task.get("status")) == "completed"
             || (value_string(task.get("status")) == "pending"
                 && value_string(task.get("lastChangedBy")) == "local"))
@@ -9132,6 +9132,561 @@ async fn bangumi_set_collection_status(
     #[cfg(not(feature = "standard"))]
     {
         let _ = (&app, subject_id, status);
+        Ok(json!({
+            "ok": false,
+            "message": "Original 版不支持 Bangumi",
+            "state": context.public_state()
+        }))
+    }
+}
+
+#[cfg(feature = "standard")]
+struct WatchedEpisodeOutcome {
+    entry_id: i64,
+    watched_episode: i64,
+    finale_completed: Option<(i64, String)>,
+    ensure_collection: bool,
+    write_payload: Option<Value>,
+    write_hash: Option<String>,
+}
+
+/// 中途追番/批量进度调整纯内核：将条目的观看进度设为 `watched_episode`（`1..=N`
+/// 标记已完成、补建缺失的前序已完成任务记录；`> N` 的已完成任务回退为待看），
+/// 严格拦截经逐集证据或下集精确时间确认尚未播出的集数，且绝不自动覆写处于
+/// `completionReview` 待核对状态的记录。
+#[cfg(feature = "standard")]
+fn apply_bangumi_watched_episode(
+    state: &mut Value,
+    subject_id: i64,
+    watched_episode: i64,
+    cached_episodes: Option<&[bangumi::BangumiEpisode]>,
+    now: i64,
+    now_ms: i64,
+) -> Result<WatchedEpisodeOutcome, String> {
+    if watched_episode < 0 {
+        return Err("无效的观看进度".into());
+    }
+    let Some(index) = state["following"].as_array().and_then(|items| {
+        items.iter().position(|item| {
+            value_i64(item.get("id")) == subject_id
+                || value_i64(item.get("bangumiId")) == subject_id
+        })
+    }) else {
+        return Err("未找到对应追番条目".into());
+    };
+
+    let (entry_id, total, display_title, cover_image, next_ep, next_airing_at, next_precision) = {
+        let entry = &state["following"][index];
+        let next = entry.get("nextAiringEpisode");
+        (
+            value_i64(entry.get("id")),
+            value_i64(entry.get("episodes")),
+            value_string(entry.get("displayTitle")),
+            value_string(entry.get("coverImage")),
+            next.and_then(|value| value.get("episode"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            next.and_then(|value| value.get("airingAt"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            next.and_then(|value| value.get("airingPrecision"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        )
+    };
+
+    if total > 0 && watched_episode > total {
+        return Err(format!("观看进度不能超过总集数（全 {total} 集）"));
+    }
+
+    // 1) 未播集数守卫：已确认未来的下集 / 缓存剧集 / 既有任务不得被提前标为已看。
+    let next_is_future = next_ep > 0
+        && next_airing_at > 0
+        && match next_precision.as_str() {
+            "instant" => next_airing_at > now,
+            "date" => next_airing_at / 86400 > now / 86400,
+            _ => next_airing_at > now,
+        };
+    if next_is_future && watched_episode >= next_ep {
+        return Err(format!(
+            "第 {next_ep} 集尚未播出，最多可标记到第 {} 集",
+            (next_ep - 1).max(0)
+        ));
+    }
+
+    let mut episode_meta: HashMap<i64, (i64, Option<(i64, bool)>)> = HashMap::new();
+    if let Some(records) = cached_episodes {
+        for record in records {
+            if record.id <= 0 || record.ep_type != 0 {
+                continue;
+            }
+            let Some(ep) = bangumi_sync::episode_number(record) else {
+                continue;
+            };
+            let timestamp = record
+                .airdate
+                .as_deref()
+                .and_then(bangumi_episode_timestamp);
+            episode_meta.entry(ep).or_insert((record.id, timestamp));
+        }
+    }
+    for ep in 1..=watched_episode {
+        if let Some((_, Some((airing_at, precise)))) = episode_meta.get(&ep) {
+            let is_future = if *precise {
+                *airing_at > now
+            } else {
+                *airing_at / 86400 > now / 86400
+            };
+            if is_future {
+                return Err(format!("第 {ep} 集尚未播出，无法标记为已看"));
+            }
+        }
+    }
+    for task in state["tasks"].as_array().into_iter().flatten() {
+        let matches_entry =
+            value_i64(task.get("animeId")) == entry_id || value_i64(task.get("subjectId")) == entry_id;
+        if !matches_entry {
+            continue;
+        }
+        let ep = value_i64(task.get("episode"));
+        if ep > 0
+            && ep <= watched_episode
+            && task["completionReview"]["decision"] != "keep"
+            && watch_history::is_future(task, now)
+        {
+            return Err(format!("第 {ep} 集尚未播出，无法标记为已看"));
+        }
+    }
+
+    // 2) 更新既有任务，并记录 1..=watched_episode 中已存在的集号。
+    let mut existing_episodes: HashSet<i64> = HashSet::new();
+    if let Some(tasks) = state["tasks"].as_array_mut() {
+        for task in tasks.iter_mut() {
+            let matches_entry = value_i64(task.get("animeId")) == entry_id
+                || value_i64(task.get("subjectId")) == entry_id;
+            if !matches_entry {
+                continue;
+            }
+            let ep = value_i64(task.get("episode"));
+            if ep <= 0 || (total > 0 && ep > total) {
+                continue;
+            }
+            if watch_history::needs_review(task) {
+                continue;
+            }
+            if ep <= watched_episode {
+                existing_episodes.insert(ep);
+                if value_string(task.get("status")) != "completed" {
+                    task["status"] = json!("completed");
+                    task["statusSource"] = json!("local");
+                    task["completedAt"] = json!(now);
+                    task["syncUpdatedAt"] = json!(now_ms);
+                    task["lastChangedBy"] = json!("local");
+                    if task["completionReview"].is_object() {
+                        task["completionReview"]["decision"] = json!("keep");
+                        task["completionReview"]["resolvedAt"] = json!(now_ms);
+                    }
+                    if let Some(object) = task.as_object_mut() {
+                        object.remove("lastPushedToBangumiAt");
+                    }
+                }
+                if value_i64(task.get("subjectId")) <= 0 && subject_id > 0 {
+                    task["subjectId"] = json!(subject_id);
+                }
+                if value_i64(task.get("episodeId")) <= 0 {
+                    if let Some((episode_id, _)) = episode_meta.get(&ep) {
+                        if *episode_id > 0 {
+                            task["episodeId"] = json!(*episode_id);
+                        }
+                    }
+                }
+            } else if value_string(task.get("status")) == "completed" {
+                task["status"] = json!("pending");
+                task["statusSource"] = json!("local");
+                task["completedAt"] = Value::Null;
+                task["syncUpdatedAt"] = json!(now_ms);
+                task["lastChangedBy"] = json!("local");
+                if let Some(object) = task.as_object_mut() {
+                    object.remove("lastPushedToBangumiAt");
+                }
+            }
+        }
+    }
+
+    // 3) 补建缺失的前序集已完成记录（中途追番根治核心：保留既有记录时间戳，仅补漏集）。
+    if let Some(tasks) = state["tasks"].as_array_mut() {
+        for ep in 1..=watched_episode {
+            if existing_episodes.contains(&ep) {
+                continue;
+            }
+            let mut task = json!({
+                "id": format!("{entry_id}-{ep}"),
+                "animeId": entry_id,
+                "subjectId": subject_id,
+                "animeTitle": display_title,
+                "coverImage": cover_image,
+                "episode": ep,
+                "episodeSortKey": ep.to_string(),
+                "episodeType": "regular",
+                "airingAt": 0,
+                "status": "completed",
+                "statusSource": "local",
+                "createdAt": now,
+                "completedAt": now,
+                "syncUpdatedAt": now_ms,
+                "lastChangedBy": "local",
+            });
+            if let Some((episode_id, timestamp)) = episode_meta.get(&ep) {
+                if *episode_id > 0 {
+                    task["episodeId"] = json!(*episode_id);
+                }
+                if let Some((airing_at, precise)) = timestamp {
+                    task["airingAt"] = json!(*airing_at);
+                    task["airingPrecision"] = json!(if *precise { "instant" } else { "date" });
+                    task["airingSource"] = json!("bangumi_episode");
+                }
+            }
+            tasks.push(task);
+        }
+        tasks.sort_by(|left, right| {
+            value_i64(right.get("airingAt"))
+                .cmp(&value_i64(left.get("airingAt")))
+                .then_with(|| value_i64(right.get("episode")).cmp(&value_i64(left.get("episode"))))
+        });
+    }
+
+    // 4) 更新条目进度；若已看到最后一话且当前处于追踪中，自动转「看过」并准备触发评分横幅。
+    let mut finale_completed: Option<(i64, String)> = None;
+    let entry = &mut state["following"][index];
+    entry["watchedEpisode"] = json!(watched_episode);
+    entry["syncUpdatedAt"] = json!(now_ms);
+    let current_status = value_string(entry.get("bangumiStatus"));
+    if total > 0 && watched_episode >= total && !bangumi_status_blocks_tracking(&current_status) {
+        entry["bangumiStatus"] = json!("done");
+        entry["lastChangedBy"] = json!("local");
+        finale_completed = Some((subject_id, display_title));
+    }
+    let ensure_collection = finale_completed.is_some()
+        || (entry
+            .get("lastPulledPayloadHash")
+            .is_none_or(Value::is_null)
+            && entry
+                .get("lastPushedPayloadHash")
+                .is_none_or(Value::is_null));
+    let write_payload = ensure_collection.then(|| bangumi_sync::local_collection_payload(entry));
+    let write_hash = ensure_collection.then(|| bangumi_sync::local_collection_hash(entry));
+
+    Ok(WatchedEpisodeOutcome {
+        entry_id,
+        watched_episode,
+        finale_completed,
+        ensure_collection,
+        write_payload,
+        write_hash,
+    })
+}
+
+/// 中途追番/批量进度设置命令：`bangumi_set_watched_episode({ subjectId, watchedEpisode })`
+/// → `{ ok, message, state }`。本地立即补齐 `1..=N` 已看任务并更新 `watchedEpisode`
+/// （下调时同步回退超出集数），有 Token 时立即批量写回 Bangumi（首次追番自动建收藏）；
+/// 写回失败不阻断本地生效，未推送集数自动受 `has_local_progress` 保护并在后续同步重试。
+#[tauri::command]
+async fn bangumi_set_watched_episode(
+    app: AppHandle,
+    context: State<'_, AppContext>,
+    subject_id: i64,
+    watched_episode: i64,
+) -> Result<Value, String> {
+    if context.original {
+        return Ok(json!({
+            "ok": false,
+            "message": "Original 版不支持 Bangumi",
+            "state": context.public_state()
+        }));
+    }
+    #[cfg(feature = "standard")]
+    {
+        let _sync_guard = context.bangumi_sync_lock.lock().await;
+        let loaded_token = load_bangumi_token_async(&context).await;
+        let has_token = loaded_token
+            .as_deref()
+            .is_some_and(|token| !token.trim().is_empty());
+        let cache_dir = bangumi_cache_dir(&context);
+        let now = now_seconds();
+        let now_ms = now_millis();
+        let cached_episodes =
+            bangumi_episode_records_from_cache(&cache_dir, subject_id, now, i64::MAX);
+        let (outcome, base) = {
+            let mut state = context.state.lock().map_err(|_| "状态锁不可用")?;
+            let outcome = match apply_bangumi_watched_episode(
+                &mut state,
+                subject_id,
+                watched_episode,
+                cached_episodes.as_deref(),
+                now,
+                now_ms,
+            ) {
+                Ok(outcome) => outcome,
+                Err(message) => {
+                    drop(state);
+                    return Ok(json!({
+                        "ok": false,
+                        "message": message,
+                        "state": context.public_state()
+                    }));
+                }
+            };
+            let base = bangumi_base_urls(&state);
+            (outcome, base)
+        };
+        if let Some((finale_subject_id, display_title)) = outcome.finale_completed.clone() {
+            let _ = app.emit(
+                "finale-completed",
+                json!({"subjectId": finale_subject_id, "displayTitle": display_title}),
+            );
+        }
+        context.save_state().map_err(|error| error.to_string())?;
+        refresh_mobile_configuration(&app, &context).await?;
+        emit_state(&app, &context);
+
+        let message = if has_token {
+            if let Some(token) = loaded_token {
+                let http_client = context.http_client().map_err(|error| error.to_string())?;
+                let client = bangumi::HttpBangumiClient::new(http_client, base);
+                let mut sync_error: Option<String> = None;
+
+                if outcome.ensure_collection {
+                    if let Some(payload) = outcome.write_payload.as_ref() {
+                        let collection_result = match client
+                            .update_collection(&token, subject_id, payload, false)
+                            .await
+                        {
+                            Ok(()) => Ok(()),
+                            Err(bangumi::BangumiApiError::NotFound { .. }) => {
+                                client
+                                    .update_collection(&token, subject_id, payload, true)
+                                    .await
+                            }
+                            Err(error) => Err(error),
+                        };
+                        match collection_result {
+                            Ok(()) => {
+                                let mut state =
+                                    context.state.lock().map_err(|_| "状态锁不可用")?;
+                                if let Some(entry) =
+                                    state["following"].as_array_mut().and_then(|items| {
+                                        items.iter_mut().find(|item| {
+                                            value_i64(item.get("id")) == outcome.entry_id
+                                        })
+                                    })
+                                {
+                                    entry["lastPushedPayloadHash"] = json!(outcome.write_hash);
+                                    entry["lastPushedToBangumiAt"] = json!(now_seconds());
+                                }
+                            }
+                            Err(error) => {
+                                sync_error = Some(bangumi_commands::request_error_message(error));
+                            }
+                        }
+                    }
+                }
+
+                if sync_error.is_none() {
+                    let needs_resolution = {
+                        let state = context.state.lock().map_err(|_| "状态锁不可用")?;
+                        state["tasks"].as_array().into_iter().flatten().any(|task| {
+                            value_i64(task.get("subjectId")) == subject_id
+                                && bangumi_sync::push_candidate_task(task)
+                                && value_i64(task.get("episodeId")) <= 0
+                        })
+                    };
+                    if needs_resolution {
+                        match bangumi_sync::resolve_subject_episode_ids(
+                            &client,
+                            &cache_dir,
+                            subject_id,
+                            now_seconds(),
+                        )
+                        .await
+                        {
+                            Ok(mapping) => {
+                                let fresh_records = bangumi_episode_records_from_cache(
+                                    &cache_dir,
+                                    subject_id,
+                                    now_seconds(),
+                                    i64::MAX,
+                                );
+                                let mut airdate_map: HashMap<i64, (i64, bool)> = HashMap::new();
+                                if let Some(records) = fresh_records {
+                                    for record in records {
+                                        if record.ep_type != 0 {
+                                            continue;
+                                        }
+                                        if let (Some(ep), Some(ts)) = (
+                                            bangumi_sync::episode_number(&record),
+                                            record
+                                                .airdate
+                                                .as_deref()
+                                                .and_then(bangumi_episode_timestamp),
+                                        ) {
+                                            airdate_map.entry(ep).or_insert(ts);
+                                        }
+                                    }
+                                }
+                                let mut state =
+                                    context.state.lock().map_err(|_| "状态锁不可用")?;
+                                let bound_at = now_millis();
+                                for task in state["tasks"].as_array_mut().into_iter().flatten() {
+                                    if value_i64(task.get("subjectId")) != subject_id
+                                        || !bangumi_sync::push_candidate_task(task)
+                                    {
+                                        continue;
+                                    }
+                                    let ep = value_i64(task.get("episode"));
+                                    if value_i64(task.get("episodeId")) <= 0 {
+                                        if let Some(&episode_id) = mapping.get(&ep) {
+                                            task["episodeId"] = json!(episode_id);
+                                            task["syncUpdatedAt"] = json!(bound_at);
+                                        }
+                                    }
+                                    if value_i64(task.get("airingAt")) <= 0 {
+                                        if let Some(&(airing_at, precise)) = airdate_map.get(&ep) {
+                                            task["airingAt"] = json!(airing_at);
+                                            task["airingPrecision"] =
+                                                json!(if precise { "instant" } else { "date" });
+                                            task["airingSource"] = json!("bangumi_episode");
+                                        }
+                                    }
+                                }
+                            }
+                            Err(message) => {
+                                sync_error = Some(message);
+                            }
+                        }
+                    }
+                }
+
+                if sync_error.is_none() {
+                    let (watched_snapshots, unwatched_snapshots) = {
+                        let state = context.state.lock().map_err(|_| "状态锁不可用")?;
+                        let mut watched = Vec::new();
+                        let mut unwatched = Vec::new();
+                        for task in state["tasks"].as_array().into_iter().flatten() {
+                            if value_i64(task.get("subjectId")) != subject_id
+                                || !bangumi_sync::push_candidate_task(task)
+                                || value_i64(task.get("episodeId")) <= 0
+                            {
+                                continue;
+                            }
+                            if value_string(task.get("status")) == "completed" {
+                                watched.push(task.clone());
+                            } else {
+                                unwatched.push(task.clone());
+                            }
+                        }
+                        (watched, unwatched)
+                    };
+
+                    for (snapshots, target_type) in [
+                        (watched_snapshots, bangumi::EpisodeCollectionType::Watched),
+                        (
+                            unwatched_snapshots,
+                            bangumi::EpisodeCollectionType::NotCollected,
+                        ),
+                    ] {
+                        if snapshots.is_empty() {
+                            continue;
+                        }
+                        let mut episode_ids: Vec<i64> = snapshots
+                            .iter()
+                            .map(|task| value_i64(task.get("episodeId")))
+                            .collect();
+                        episode_ids.sort_unstable();
+                        episode_ids.dedup();
+                        match client
+                            .update_episode_progress_batch(
+                                &token,
+                                subject_id,
+                                &episode_ids,
+                                target_type,
+                            )
+                            .await
+                        {
+                            Ok(()) => {
+                                let pushed_at = now_seconds();
+                                let mut state =
+                                    context.state.lock().map_err(|_| "状态锁不可用")?;
+                                for snapshot in &snapshots {
+                                    if let Some(task) = state["tasks"]
+                                        .as_array_mut()
+                                        .into_iter()
+                                        .flatten()
+                                        .find(|task| {
+                                            task.get("id") == snapshot.get("id")
+                                                && task.get("syncUpdatedAt")
+                                                    == snapshot.get("syncUpdatedAt")
+                                                && task.get("status") == snapshot.get("status")
+                                        })
+                                    {
+                                        task["lastPushedToBangumiAt"] = json!(pushed_at);
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                sync_error = Some(bangumi_commands::request_error_message(error));
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                match sync_error {
+                    None => {
+                        if outcome.watched_episode == 0 {
+                            "进度已清零并写回 Bangumi".to_string()
+                        } else {
+                            format!(
+                                "进度已更新至第 {} 集并写回 Bangumi",
+                                outcome.watched_episode
+                            )
+                        }
+                    }
+                    Some(err) => {
+                        if outcome.watched_episode == 0 {
+                            format!("本地进度已清零，Bangumi 写回失败：{err}")
+                        } else {
+                            format!(
+                                "本地进度已更新至第 {} 集，Bangumi 写回失败：{err}",
+                                outcome.watched_episode
+                            )
+                        }
+                    }
+                }
+            } else {
+                "未连接 Bangumi，进度已在本地更新".to_string()
+            }
+        } else if outcome.watched_episode == 0 {
+            "未连接 Bangumi，本地进度已清零".to_string()
+        } else {
+            format!(
+                "未连接 Bangumi，本地进度已更新至第 {} 集",
+                outcome.watched_episode
+            )
+        };
+
+        context.save_state().map_err(|error| error.to_string())?;
+        context.webdav_wakeup.notify_one();
+        notify_bangumi_sync_wakeup(true);
+        refresh_mobile_configuration(&app, &context).await?;
+        #[cfg(target_os = "android")]
+        enqueue_native_sync(&app).await;
+        emit_state(&app, &context);
+        return Ok(json!({"ok": true, "message": message, "state": context.public_state()}));
+    }
+    #[cfg(not(feature = "standard"))]
+    {
+        let _ = (&app, subject_id, watched_episode);
         Ok(json!({
             "ok": false,
             "message": "Original 版不支持 Bangumi",
@@ -10885,6 +11440,7 @@ pub fn run() {
             bangumi_update_sync_settings,
             bangumi_set_rating,
             bangumi_set_collection_status,
+            bangumi_set_watched_episode,
             toggle_task,
             resolve_task_review,
             update_settings,

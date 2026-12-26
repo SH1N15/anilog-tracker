@@ -54,6 +54,7 @@ for (const command of [
   'clear_cache',
   'bangumi_update_sync_settings',
   'bangumi_set_rating',
+  'bangumi_set_watched_episode',
   'bangumi_auth_status',
   'bangumi_save_token',
   'bangumi_disconnect',

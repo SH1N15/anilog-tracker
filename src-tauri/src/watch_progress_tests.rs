@@ -381,3 +381,210 @@ fn same_day_multiple_split_episodes_do_not_share_one_precision_timestamp() {
             .all(|(_, _, at, aired)| *at == midnight && !aired)
     );
 }
+
+#[test]
+fn mid_season_catch_up_backfills_missing_earlier_episodes_and_protects_pull() {
+    use bangumi::BangumiTokenStore;
+    use bangumi::test_support::MockBangumiServer;
+
+    let now = 1_798_287_400;
+    let now_ms = now * 1000;
+    let mut state = default_state(false);
+    state["bangumi"]["syncEnabled"] = json!(true);
+    state["bangumi"]["pullCollections"] = json!(true);
+    state["bangumi"]["pushCompletedEpisodes"] = json!(true);
+    state["following"] = json!([{
+        "id": 554779, "source": "bangumi", "bangumiId": 554779, "anilistId": 191656,
+        "title": {"native": "学生会也有洞！"}, "displayTitle": "学生会也有洞！",
+        "coverImage": "https://example.com/cover.jpg",
+        "episodes": 12, "watchedEpisode": 7, "bangumiStatus": "doing",
+        "followedAt": 1_792_928_992, "syncUpdatedAt": 1_797_735_329_230_i64,
+        "lastChangedBy": "bangumi",
+        "lastPulledPayloadHash": "remote-hash",
+        "lastPushedPayloadHash": "remote-hash",
+        "nextAiringEpisode": {
+            "episode": 12, "airingAt": now + 10_800, "airingPrecision": "instant",
+            "episodeId": 1738546, "source": "bangumi_episode"
+        }
+    }]);
+    state["tasks"] = json!((5..=11).map(|ep| json!({
+        "id": format!("554779-{ep}"), "animeId": 554779, "subjectId": 554779,
+        "episode": ep, "episodeId": 1_738_534 + ep, "status": "completed",
+        "statusSource": "local", "airingAt": now - (12 - ep) * 604_800,
+        "completedAt": now - (12 - ep) * 600_000,
+        "lastChangedBy": "local", "lastPushedToBangumiAt": now - 10_000,
+        "syncUpdatedAt": (now - 10_000) * 1000
+    })).collect::<Vec<_>>());
+
+    let cached_episodes: Vec<bangumi::BangumiEpisode> = (1..=12)
+        .map(|ep| bangumi::BangumiEpisode {
+            id: 1_738_534 + ep,
+            ep_type: 0,
+            ep: Some(ep as f64),
+            sort: Some(ep as f64),
+            airdate: Some(if ep == 12 {
+                "2026-12-27".into()
+            } else {
+                format!("2026-10-{:02}", (ep as u32).min(28))
+            }),
+            ..Default::default()
+        })
+        .collect();
+
+    // Unaired ep 12 is strictly rejected
+    let unaired = apply_bangumi_watched_episode(
+        &mut state,
+        554779,
+        12,
+        Some(&cached_episodes),
+        now,
+        now_ms,
+    );
+    assert!(unaired.is_err());
+
+    // Catch up to ep 11: creates missing ep 1..=4 locally, preserves ep 5..=11 timestamps & push markers
+    let outcome = apply_bangumi_watched_episode(
+        &mut state,
+        554779,
+        11,
+        Some(&cached_episodes),
+        now,
+        now_ms,
+    )
+    .expect("catch up to ep 11 should succeed");
+    assert_eq!(outcome.watched_episode, 11);
+    assert!(outcome.finale_completed.is_none());
+    assert!(!outcome.ensure_collection);
+    assert_eq!(state["following"][0]["watchedEpisode"], 11);
+    assert_eq!(state["tasks"].as_array().unwrap().len(), 11);
+
+    // Ep 5..=11 kept their original lastPushedToBangumiAt; ep 1..=4 are pending push with episodeId bound
+    let pending_push_eps: Vec<i64> = state["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|task| bangumi_sync::push_candidate_task(task))
+        .map(|task| value_i64(task.get("episode")))
+        .collect();
+    let mut sorted_push = pending_push_eps.clone();
+    sorted_push.sort_unstable();
+    assert_eq!(sorted_push, vec![1, 2, 3, 4]);
+
+    // heal_following_progress keeps 11
+    heal_following_progress(&mut state);
+    assert_eq!(state["following"][0]["watchedEpisode"], 11);
+
+    // Pull with stale remote ep_status=7 cannot clobber local watchedEpisode=11 before push completes
+    let server = MockBangumiServer::spawn(Arc::new(|method, target, _, _| {
+        if method == "GET" && target.contains("/collections") {
+            (
+                200,
+                vec![],
+                json!({
+                    "total": 1, "limit": 50, "offset": 0,
+                    "data": [{
+                        "subject_id": 554779, "subject_type": 2, "type": 3,
+                        "rate": 0, "ep_status": 7, "tags": [], "private": false
+                    }]
+                })
+                .to_string(),
+            )
+        } else {
+            (204, vec![], String::new())
+        }
+    }));
+    let http = bangumi::HttpBangumiClient::with_base(bangumi::BangumiBaseUrls {
+        root: server.url(),
+        v0: format!("{}/v0", server.url()),
+    })
+    .unwrap();
+    let tokens = bangumi::MemoryTokenStore::new();
+    tokens.store("unit-test-token").unwrap();
+    let username = Mutex::new(Some("unit_user".to_string()));
+    let shared_state = Mutex::new(state);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    runtime.block_on(bangumi_sync::run_bangumi_collection_sync(
+        &http,
+        &tokens,
+        &username,
+        &shared_state,
+        &json!({}),
+    ));
+    assert_eq!(
+        shared_state.lock().unwrap()["following"][0]["watchedEpisode"],
+        11,
+        "stale remote ep_status=7 must not overwrite unpushed local catch-up progress"
+    );
+
+    // Push uploads ONLY missing ep 1..=4 (not already-pushed ep 5..=11)
+    let push_report = runtime.block_on(bangumi_sync::push_local_changes(
+        &http,
+        &tokens,
+        &username,
+        &shared_state,
+        &std::env::temp_dir(),
+    ));
+    assert!(push_report.errors.is_empty(), "{:?}", push_report.errors);
+    assert_eq!(push_report.pushed, 1);
+    let patch_req = server
+        .requests()
+        .into_iter()
+        .find(|req| req.method == "PATCH" && req.target == "/v0/users/-/collections/554779/episodes")
+        .expect("expected batch PATCH for missing episodes");
+    let body: Value = serde_json::from_str(&patch_req.body).unwrap();
+    assert_eq!(body["type"], 2);
+    assert_eq!(
+        body["episode_id"],
+        json!([1738535, 1738536, 1738537, 1738538])
+    );
+}
+
+#[test]
+fn setting_watched_episode_handles_finale_and_lowering_progress() {
+    let now = 1_798_400_000;
+    let now_ms = now * 1000;
+    let mut state = default_state(false);
+    state["following"] = json!([{
+        "id": 554779, "source": "bangumi", "bangumiId": 554779,
+        "title": {"native": "学生会也有洞！"}, "displayTitle": "学生会也有洞！",
+        "coverImage": "", "episodes": 12, "watchedEpisode": null,
+        "bangumiStatus": "doing", "followedAt": 1_792_928_992, "syncUpdatedAt": 1000
+    }]);
+
+    // Fresh mid-season follow: jump straight to finale (all 12 aired) -> auto-done + finale_completed
+    let outcome = apply_bangumi_watched_episode(&mut state, 554779, 12, None, now, now_ms).unwrap();
+    assert_eq!(outcome.watched_episode, 12);
+    assert!(outcome.ensure_collection);
+    assert_eq!(
+        outcome.finale_completed,
+        Some((554779, "学生会也有洞！".to_string()))
+    );
+    assert_eq!(state["following"][0]["bangumiStatus"], "done");
+    assert_eq!(state["following"][0]["watchedEpisode"], 12);
+    assert_eq!(state["tasks"].as_array().unwrap().len(), 12);
+
+    // Lowering progress from 12 down to 4 flips ep 5..=12 back to pending
+    let lowered = apply_bangumi_watched_episode(&mut state, 554779, 4, None, now + 10, now_ms + 10_000).unwrap();
+    assert_eq!(lowered.watched_episode, 4);
+    assert_eq!(state["following"][0]["watchedEpisode"], 4);
+    let completed: Vec<i64> = state["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|task| task["status"] == "completed")
+        .map(|task| value_i64(task.get("episode")))
+        .collect();
+    let pending: Vec<i64> = state["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|task| task["status"] == "pending")
+        .map(|task| value_i64(task.get("episode")))
+        .collect();
+    assert_eq!(completed.len(), 4);
+    assert_eq!(pending.len(), 8);
+}
